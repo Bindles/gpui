@@ -110,7 +110,10 @@ struct DirectWriteState {
     fonts: Vec<FontInfo>,
     font_files: FontDataCache<FontFileKey>,
     font_to_font_id: FxHashMap<Font, FontId>,
-    font_info_cache: FxHashMap<usize, FontId>,
+    /// Cached font IDs keyed by the raw COM face address. The stored face keeps
+    /// the COM object alive so DirectWrite cannot reuse its address for a
+    /// different font while the entry exists.
+    font_info_cache: FxHashMap<usize, (IDWriteFontFace3, FontId)>,
     tab_intervals: FxHashMap<(FontId, Pixels), Pixels>,
     layout_line_scratch: Vec<u16>,
     glyph_utf16_starts_scratch: Vec<usize>,
@@ -391,10 +394,10 @@ impl DirectWriteState {
         })?;
 
         let key = font_face.cast::<IUnknown>().log_err()?.as_raw().addr();
-        if let Some(&id) = self.font_info_cache.get(&key)
+        if let Some((_, id)) = self.font_info_cache.get(&key)
             && self.fonts[id.0].font_face == font_face
         {
-            return Some(id);
+            return Some(*id);
         }
         // SAFETY: The mapped font's family and collection are live COM objects.
         let (names, font_collection) = unsafe {
@@ -421,8 +424,10 @@ impl DirectWriteState {
 
     fn cache_font_info(&mut self, info: FontInfo, font_face_key: usize) -> FontId {
         let font_id = FontId(self.fonts.len());
+        let font_face = info.font_face.clone();
         self.fonts.push(info);
-        self.font_info_cache.insert(font_face_key, font_id);
+        self.font_info_cache
+            .insert(font_face_key, (font_face, font_id));
         font_id
     }
 
@@ -1651,7 +1656,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
             .text_system
             .font_info_cache
             .get(&font_face_key)
-            .copied()
+            .map(|(_, font_id)| *font_id)
             // in some circumstances, we might be getting served a FontFace that we did not create ourselves
             // so create a new font from it and cache it accordingly. The usual culprit here seems to be Segoe UI Symbol
             .map_or_else(
@@ -1668,7 +1673,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                     context
                         .text_system
                         .font_info_cache
-                        .insert(font_face_key, font_id);
+                        .insert(font_face_key, ((*font_face).clone(), font_id));
                     windows::core::Result::Ok(font_id)
                 },
                 Ok,
@@ -2502,6 +2507,43 @@ mod tests {
             system.fallback_font(base, character, &[fallback]),
             Some(fallback)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn fallback_face_cache_keeps_its_face_alive() -> Result<()> {
+        use gpui::FontStyle;
+        use windows::core::{IUnknown, Interface};
+
+        let system = DirectWriteTextSystem::new()?;
+        let regular = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
+        let italic = include_bytes!("../../../assets/fonts/lilex/Lilex-Italic.ttf");
+        system.add_fonts(vec![Cow::Borrowed(regular), Cow::Borrowed(italic)])?;
+        let base = system.font_id(&Font {
+            family: "Consolas".into(),
+            style: FontStyle::Italic,
+            fallbacks: Some(FontFallbacks::from_fonts(vec!["Lilex".into()])),
+            ..Default::default()
+        })?;
+        let text = "\u{e0b0}";
+        let layout = system.layout_line(
+            text,
+            px(16.0),
+            &[FontRun {
+                font_id: base,
+                len: text.len(),
+            }],
+        );
+        assert!(!layout.runs.is_empty());
+        drop(layout);
+
+        let state = system.state.read();
+        let entries: Vec<_> = state.font_info_cache.iter().collect();
+        assert!(!entries.is_empty());
+        for (address, (face, _)) in entries {
+            let face_address = face.cast::<IUnknown>().unwrap().as_raw().addr();
+            assert_eq!(face_address, *address);
+        }
         Ok(())
     }
 
