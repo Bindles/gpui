@@ -6,7 +6,11 @@ use gpui::{
     PlatformInputHandler, Point, ScrollDelta, ScrollSource, UTF16Selection, Window, WindowBounds,
     point, px,
 };
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    ops::Range,
+    rc::Rc,
+};
 use windows::Win32::{
     Foundation::{LPARAM, POINT, WPARAM},
     Graphics::Gdi::ClientToScreen,
@@ -123,6 +127,54 @@ fn client_drag_captures_until_release_and_wheels_use_screen_coordinates() -> any
         assert_eq!(other, 0.);
         assert_eq!(axis.signum(), sign);
     }
+    Ok(())
+}
+
+#[test]
+fn page_scroll_wheel_setting_scrolls_one_page() -> anyhow::Result<()> {
+    let (up, down, page) = with_custom_title_bar(|_, hwnd, _, platform| {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let page = inner.state.content_size().height;
+        let delta = Rc::new(Cell::new(None));
+        inner.state.callbacks.input.set(Some(Box::new({
+            let delta = delta.clone();
+            move |event| {
+                if let PlatformInput::Scroll(event) = event {
+                    delta.set(Some(event.delta));
+                }
+                DispatchEventResult {
+                    propagate: false,
+                    default_prevented: false,
+                }
+            }
+        })));
+        // SPI_GETWHEELSCROLLLINES returns u32::MAX for "One screen at a time".
+        inner
+            .system_settings
+            .mouse_wheel_settings
+            .wheel_scroll_lines
+            .set(u32::MAX);
+        let notch = |steps: i16| WPARAM((steps as u16 as usize) << 16);
+        // SAFETY: The messages carry no pointers and target this live HWND.
+        unsafe {
+            SendMessageW(hwnd, WM_MOUSEWHEEL, Some(notch(120)), Some(LPARAM(0)));
+        }
+        let up = delta.take();
+        // SAFETY: Same as above.
+        unsafe {
+            SendMessageW(hwnd, WM_MOUSEWHEEL, Some(notch(-120)), Some(LPARAM(0)));
+        }
+        let down = delta.take();
+        (up, down, page)
+    })?;
+    assert!(
+        matches!(up, Some(ScrollDelta::Pixels(delta)) if delta == point(px(0.0), page)),
+        "expected one page up, got {up:?}"
+    );
+    assert!(
+        matches!(down, Some(ScrollDelta::Pixels(delta)) if delta == point(px(0.0), -page)),
+        "expected one page down, got {down:?}"
+    );
     Ok(())
 }
 
