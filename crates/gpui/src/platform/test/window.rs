@@ -66,6 +66,7 @@ pub(crate) struct TestWindowState {
     decorations: Decorations,
     external_drag_files: Vec<(PathBuf, bool)>,
     start_external_drag_result: bool,
+    cancel_ime_count: usize,
 }
 
 #[derive(Clone)]
@@ -167,8 +168,13 @@ impl TestWindow {
             decorations: Decorations::default(),
             external_drag_files: Vec::new(),
             start_external_drag_result: false,
+            cancel_ime_count: 0,
         })))
     }
+    pub fn cancel_ime_count(&self) -> usize {
+        self.0.lock().cancel_ime_count
+    }
+
     pub fn simulate_close(&self) {
         let callback = self.0.lock().close_callback.take();
         if let Some(callback) = callback {
@@ -851,6 +857,10 @@ impl PlatformWindow for TestWindow {
     }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}
+
+    fn cancel_ime(&self) {
+        self.0.lock().cancel_ime_count += 1;
+    }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         None

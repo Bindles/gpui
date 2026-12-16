@@ -738,6 +738,17 @@ impl WindowsWindowInner {
         })
     }
 
+    pub(super) fn cancel_ime(&self, handle: HWND) {
+        let Some(ctx) = ImeContext::get(handle) else {
+            return;
+        };
+        unsafe {
+            ImmNotifyIME(*ctx, NI_COMPOSITIONSTR, CPS_CANCEL, 0)
+                .ok()
+                .log_err();
+        }
+    }
+
     fn handle_ime_position(&self, handle: HWND) -> Option<isize> {
         if let Some(caret_position) = self.retrieve_caret_position() {
             self.update_ime_position(handle, caret_position);

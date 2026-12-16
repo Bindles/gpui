@@ -7590,6 +7590,11 @@ impl Window {
         self.platform_window.toggle_simple_fullscreen();
     }
 
+    /// Cancels any active IME composition in this window.
+    pub fn cancel_ime(&self) {
+        self.platform_window.cancel_ime();
+    }
+
     /// Updates the IME panel position suggestions for languages like japanese, chinese.
     pub fn invalidate_character_coordinates(&self) {
         self.on_next_frame(|window, cx| {
@@ -10072,6 +10077,17 @@ mod tests {
     /// rely on the frame waker firing whenever frame demand arises; a demand
     /// source that skips the waker shows up there as a window that silently
     /// stops repainting until unrelated activity wakes it.
+    #[gpui::test]
+    fn cancel_ime_forwards_to_the_platform_window(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| EmptyView);
+        let platform_window = cx.test_window(window.into());
+        assert_eq!(platform_window.cancel_ime_count(), 0);
+        window
+            .update(cx, |_, window, _| window.cancel_ime())
+            .expect("window exists");
+        assert_eq!(platform_window.cancel_ime_count(), 1);
+    }
+
     #[gpui::test]
     fn test_frame_waker_fires_on_frame_demand(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| EmptyView);

@@ -1514,6 +1514,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>);
 
+    /// Cancels any active IME composition on this window.
+    fn cancel_ime(&self) {}
+
     // Mobile platform methods.
 
     /// The regions of this window currently obscured or reserved by the
