@@ -1345,12 +1345,16 @@ impl WindowsPlatformInner {
         // Keep servicing those messages until the foreground tasks destroy their HWNDs.
         loop {
             let Some(task) = self.closing_windows.borrow_mut().pop() else {
-                return;
+                break;
             };
             while !task.is_ready() {
                 self.dispatch_next_message();
             }
         }
+        // Foreground tasks spawned while windows were being destroyed (for example,
+        // activation updates from WM_ACTIVATE) can capture a window and keep its
+        // renderer and the dispatcher's sender in a cycle. Drop them before exit.
+        self.foreground.discard_pending();
     }
 
     pub(crate) fn track_window_destruction(&self, destruction: Task<()>) {
@@ -1869,6 +1873,28 @@ mod tests {
 
         let _graphics = platform.inner.state.graphics.borrow_mut();
         assert!(platform.debug_state()["graphics_available"].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_discards_pending_foreground_tasks() -> anyhow::Result<()> {
+        use std::rc::Rc;
+
+        let platform = super::WindowsPlatform::new(true)?;
+        let sentinel = Rc::new(());
+        let weak = Rc::downgrade(&sentinel);
+        platform
+            .foreground_executor
+            .spawn(async move {
+                drop(sentinel);
+            })
+            .detach();
+        anyhow::ensure!(weak.upgrade().is_some(), "task was not pending");
+        platform.inner.shutdown();
+        anyhow::ensure!(
+            weak.upgrade().is_none(),
+            "shutdown did not discard pending task"
+        );
         Ok(())
     }
 

@@ -108,6 +108,13 @@ impl ForegroundQueue {
         Some(runnable)
     }
 
+    /// Drops foreground tasks that were still queued when the app stopped pumping.
+    pub(crate) fn discard_pending(&self) {
+        for runnable in self.receiver.clone().try_iter() {
+            drop(runnable);
+        }
+    }
+
     /// The size/move timer does not consume the posted wake or own its flag.
     pub(crate) fn drain_during_resize(&self) {
         for runnable in self.receiver.clone().try_iter().map_while(Result::ok) {

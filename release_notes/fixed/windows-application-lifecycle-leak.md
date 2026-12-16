@@ -1,0 +1,1 @@
+gpui_platform_windows: Dropping pending foreground tasks during shutdown releases the window renderer and breaks the dispatcher cycle, so each `Application` lifecycle no longer leaks threads, handles, and memory.
