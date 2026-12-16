@@ -3091,6 +3091,107 @@ mod tests {
     }
 
     #[test]
+    fn resizing_across_a_monitor_boundary_updates_the_display() -> anyhow::Result<()> {
+        use super::WindowsDisplay;
+        use gpui::PlatformDisplay as _;
+        use std::rc::Rc;
+
+        let Some(primary) = WindowsDisplay::primary_monitor() else {
+            return Ok(());
+        };
+        let Some(other) = WindowsDisplay::displays()
+            .into_iter()
+            .find(|display| display.id() != primary.id())
+            .and_then(|display| WindowsDisplay::new(display.id()))
+        else {
+            eprintln!("Skipping resize across displays: requires two monitors");
+            return Ok(());
+        };
+
+        // Find two adjacent displays with enough space for a 100px window that
+        // grows to 500px without moving its top-left corner across the share.
+        let mut case = None;
+        for (start, target) in [(primary, other), (other, primary)] {
+            let start_bounds = start.physical_bounds();
+            let target_bounds = target.physical_bounds();
+            let overlap = |start_min: i32, start_max: i32, target_min: i32, target_max: i32| {
+                (start_min.max(target_min), start_max.min(target_max))
+            };
+            if start_bounds.right() == target_bounds.left() {
+                let (top, bottom) = overlap(
+                    start_bounds.top().0,
+                    start_bounds.bottom().0,
+                    target_bounds.top().0,
+                    target_bounds.bottom().0,
+                );
+                if bottom - top >= 100
+                    && start_bounds.left().0 <= target_bounds.left().0 - 120
+                    && target_bounds.right().0 >= target_bounds.left().0 + 380
+                {
+                    let y = top + (bottom - top - 100) / 2;
+                    case = Some((
+                        start,
+                        target,
+                        Bounds::new(
+                            point(DevicePixels(target_bounds.left().0 - 120), DevicePixels(y)),
+                            size(DevicePixels(100), DevicePixels(100)),
+                        ),
+                        size(DevicePixels(500), DevicePixels(100)),
+                    ));
+                    break;
+                }
+            } else if start_bounds.bottom() == target_bounds.top() {
+                let (left, right) = overlap(
+                    start_bounds.left().0,
+                    start_bounds.right().0,
+                    target_bounds.left().0,
+                    target_bounds.right().0,
+                );
+                if right - left >= 100
+                    && start_bounds.top().0 <= target_bounds.top().0 - 120
+                    && target_bounds.bottom().0 >= target_bounds.top().0 + 380
+                {
+                    let x = left + (right - left - 100) / 2;
+                    case = Some((
+                        start,
+                        target,
+                        Bounds::new(
+                            point(DevicePixels(x), DevicePixels(target_bounds.top().0 - 120)),
+                            size(DevicePixels(100), DevicePixels(100)),
+                        ),
+                        size(DevicePixels(100), DevicePixels(500)),
+                    ));
+                    break;
+                }
+            }
+        }
+        let Some((start, target, initial_frame, resized_frame)) = case else {
+            eprintln!("Skipping resize across displays: no adjacent displays with shared space");
+            return Ok(());
+        };
+
+        let scale = start.scale_factor();
+        let initial = initial_frame.to_pixels(scale);
+        let resized = resized_frame.to_pixels(scale);
+        let (before, after) = inspect_window_on_display(
+            Rc::new(crate::WindowsPlatform::for_window_tests()?),
+            initial,
+            start.id(),
+            async move |cx, _| {
+                let before = save(cx).1;
+                update_and_wait(cx, |window| window.resize(resized)).await;
+                // The display change notification runs on the foreground queue.
+                cx.foreground_executor().spawn(async {}).await;
+                let after = save(cx).1;
+                (before, after)
+            },
+        )?;
+        assert_eq!(before, start.id());
+        assert_eq!(after, target.id());
+        Ok(())
+    }
+
+    #[test]
     fn settings_change_in_fullscreen_preserves_native_restore_frame() -> anyhow::Result<()> {
         use gpui::{TitlebarOptions, WindowBounds};
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -3808,6 +3909,48 @@ mod tests {
                             .unwrap()
                     });
                     result.set(Some(inspect(&mut cx, hwnd, initial.get_bounds()).await));
+                    // SAFETY: This is the test's own UI thread.
+                    unsafe { PostQuitMessage(0) };
+                })
+                .detach();
+            }
+        });
+        result.take().context("hidden window did not open")
+    }
+
+    fn inspect_window_on_display<T: 'static>(
+        platform: std::rc::Rc<crate::WindowsPlatform>,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        display_id: gpui::DisplayId,
+        inspect: impl AsyncFnOnce(&mut gpui::AsyncWindowContext, super::HWND) -> T + 'static,
+    ) -> anyhow::Result<T> {
+        use gpui::{AppContext, Application, Empty, WindowBounds, WindowOptions};
+        use std::rc::Rc;
+        use windows::Win32::UI::WindowsAndMessaging::PostQuitMessage;
+
+        let _desktop = crate::WindowsPlatform::lock_desktop_for_test();
+        let result = Rc::new(Cell::new(None));
+        Application::with_platform(platform).run({
+            let result = result.clone();
+            move |cx| {
+                cx.set_quit_mode(gpui::QuitMode::Explicit);
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    display_id: Some(display_id),
+                    show: false,
+                    ..Default::default()
+                };
+                let window = cx.open_window(options, |_, cx| cx.new(|_| Empty));
+                cx.spawn(async move |cx| {
+                    let handle = window.await.expect("hidden window did not open");
+                    let (mut cx, hwnd) = cx.update(|cx| {
+                        handle
+                            .update(cx, |_, window, cx| {
+                                (window.to_async(cx), window_hwnd(window))
+                            })
+                            .unwrap()
+                    });
+                    result.set(Some(inspect(&mut cx, hwnd).await));
                     // SAFETY: This is the test's own UI thread.
                     unsafe { PostQuitMessage(0) };
                 })
