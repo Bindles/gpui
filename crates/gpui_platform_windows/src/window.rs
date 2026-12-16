@@ -209,6 +209,7 @@ pub(crate) struct WindowsWindowInner {
     hwnd: HWND,
     resources: Rc<WindowResources>,
     destroyed: Cell<bool>,
+    drag_drop_registered: Cell<bool>,
     pub(crate) dialog_owner: Rc<crate::dialog::DialogOwner>,
     state: WindowsWindowState,
     system_settings: WindowsSystemSettings,
@@ -511,6 +512,15 @@ impl WindowsWindowInner {
         self.resources.registry.remove(self.hwnd);
     }
 
+    pub(super) fn revoke_drag_drop(&self) {
+        if self.drag_drop_registered.replace(false) {
+            // SAFETY: The HWND is still live whenever this runs.
+            unsafe {
+                RevokeDragDrop(self.hwnd).log_err();
+            }
+        }
+    }
+
     /// Whether the window is being presented: shown and not minimized. Windows
     /// has no notification for a window fully covered by other windows, so
     /// that case reports `Visible`.
@@ -537,6 +547,7 @@ impl WindowsWindowInner {
             hwnd,
             resources: context.resources.clone(),
             destroyed: Cell::new(false),
+            drag_drop_registered: Cell::new(false),
             dialog_owner: crate::dialog::DialogOwner::new(hwnd),
             state,
             handle: context.handle,
@@ -942,9 +953,9 @@ impl Drop for WindowsWindow {
             if this.destroyed.get() {
                 return;
             }
+            this.revoke_drag_drop();
             // SAFETY: the owner thread still has a live HWND and no dialog is using it.
             unsafe {
-                RevokeDragDrop(this.hwnd).log_err();
                 DestroyWindow(this.hwnd).log_err();
             }
         });
@@ -2090,6 +2101,7 @@ fn register_drag_drop(window: &Rc<WindowsWindowInner>) -> Result<()> {
         RegisterDragDrop(window_handle, &drag_drop_handler)
             .context("unable to register drag-drop event")?;
     }
+    window.drag_drop_registered.set(true);
     Ok(())
 }
 

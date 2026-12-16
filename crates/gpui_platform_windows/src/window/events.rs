@@ -280,6 +280,10 @@ impl WindowsWindowInner {
     }
 
     fn handle_destroy_msg(&self) -> Option<isize> {
+        // Owned windows can be destroyed by Windows without going through
+        // WindowsWindow::drop, and OLE keeps its IDropTarget handler alive
+        // until RevokeDragDrop runs. Revoke while the HWND is still valid.
+        self.revoke_drag_drop();
         self.destroyed.set(true);
         // Windows also destroys owned windows when their owner is destroyed.
         self.unregister();
