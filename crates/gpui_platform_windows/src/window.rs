@@ -2327,6 +2327,47 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::{HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON};
 
     #[test]
+    fn activation_task_ignores_a_destroyed_window() -> anyhow::Result<()> {
+        use gpui::WindowBounds;
+        use std::rc::Rc;
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::System::Ole::RevokeDragDrop;
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, SendMessageW, WM_ACTIVATE};
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let called = Rc::new(Cell::new(false));
+                inner
+                    .state
+                    .callbacks
+                    .active_status_change
+                    .set(Some(Box::new({
+                        let called = called.clone();
+                        move |_| called.set(true)
+                    })));
+                // SAFETY: The test window is live on this UI thread and the message carries no
+                // pointers. WM_DESTROY follows synchronously, before the queued task runs.
+                unsafe {
+                    SendMessageW(hwnd, WM_ACTIVATE, Some(WPARAM(0)), Some(LPARAM(0)));
+                    RevokeDragDrop(hwnd).unwrap();
+                    DestroyWindow(hwnd).unwrap();
+                }
+                cx.foreground_executor().spawn(async {}).await;
+                anyhow::ensure!(
+                    !called.get(),
+                    "activation callback ran after the window was destroyed"
+                );
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
     fn registry_skips_a_window_destroyed_during_dispatch() -> anyhow::Result<()> {
         use gpui::{AppContext, Empty, WindowBounds, WindowOptions};
         use std::rc::Rc;
