@@ -36,6 +36,39 @@ use gpui::*;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
+pub(super) fn caret_rect_from_bounds(bounds: Bounds<Pixels>, scale_factor: f32) -> RECT {
+    let left = (bounds.origin.x.as_f32() * scale_factor) as i32;
+    let top = (bounds.origin.y.as_f32() * scale_factor) as i32;
+    RECT {
+        left,
+        top,
+        right: left + (bounds.size.width.as_f32() * scale_factor) as i32,
+        bottom: top + (bounds.size.height.as_f32() * scale_factor) as i32,
+    }
+}
+
+pub(super) fn ime_position_forms(caret_rect: RECT) -> (COMPOSITIONFORM, CANDIDATEFORM) {
+    (
+        COMPOSITIONFORM {
+            dwStyle: CFS_POINT,
+            ptCurrentPos: POINT {
+                x: caret_rect.left,
+                y: caret_rect.top,
+            },
+            ..Default::default()
+        },
+        CANDIDATEFORM {
+            dwIndex: 0,
+            dwStyle: CFS_EXCLUDE,
+            ptCurrentPos: POINT {
+                x: caret_rect.left,
+                y: caret_rect.bottom,
+            },
+            rcArea: caret_rect,
+        },
+    )
+}
+
 fn should_suppress_syschar(wparam: WPARAM, is_iconic: bool) -> bool {
     let ch = wparam.0;
     if ch == VK_SPACE.0 as usize {
@@ -725,52 +758,31 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
-    fn retrieve_caret_position(&self) -> Option<POINT> {
+    fn retrieve_caret_rect(&self) -> Option<RECT> {
         self.with_input_handler_and_scale_factor(|input_handler, scale_factor| {
             let caret_range = input_handler.selected_text_range(false)?;
-            let caret_position = input_handler.bounds_for_range(caret_range.range)?;
-            Some(POINT {
-                // logical to physical
-                x: (caret_position.origin.x.as_f32() * scale_factor) as i32,
-                y: (caret_position.origin.y.as_f32() * scale_factor) as i32
-                    + ((caret_position.size.height.as_f32() * scale_factor) as i32 / 2),
-            })
+            let caret_bounds = input_handler.bounds_for_range(caret_range.range)?;
+            Some(caret_rect_from_bounds(caret_bounds, scale_factor))
         })
     }
 
     fn handle_ime_position(&self, handle: HWND) -> Option<isize> {
-        if let Some(caret_position) = self.retrieve_caret_position() {
-            self.update_ime_position(handle, caret_position);
+        if let Some(caret_rect) = self.retrieve_caret_rect() {
+            self.update_ime_position(handle, caret_rect);
         }
         Some(0)
     }
 
-    pub(super) fn update_ime_position(&self, handle: HWND, caret_position: POINT) {
+    pub(super) fn update_ime_position(&self, handle: HWND, caret_rect: RECT) {
         let Some(ctx) = ImeContext::get(handle) else {
             return;
         };
+        let (composition_form, candidate_form) = ime_position_forms(caret_rect);
         unsafe {
-            ImmSetCompositionWindow(
-                *ctx,
-                &COMPOSITIONFORM {
-                    dwStyle: CFS_POINT,
-                    ptCurrentPos: caret_position,
-                    ..Default::default()
-                },
-            )
-            .ok()
-            .log_err();
-
-            ImmSetCandidateWindow(
-                *ctx,
-                &CANDIDATEFORM {
-                    dwStyle: CFS_CANDIDATEPOS,
-                    ptCurrentPos: caret_position,
-                    ..Default::default()
-                },
-            )
-            .ok()
-            .log_err();
+            ImmSetCompositionWindow(*ctx, &composition_form)
+                .ok()
+                .log_err();
+            ImmSetCandidateWindow(*ctx, &candidate_form).ok().log_err();
         }
     }
 

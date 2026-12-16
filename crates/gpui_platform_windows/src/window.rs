@@ -1313,15 +1313,8 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {
-        let scale_factor = self.state.scale_factor.get();
-        let caret_position = POINT {
-            x: (bounds.origin.x.as_f32() * scale_factor) as i32,
-            y: (bounds.origin.y.as_f32() * scale_factor) as i32
-                + ((bounds.size.height.as_f32() * scale_factor) as i32 / 2),
-        };
-
-        self.inner
-            .update_ime_position(self.inner.hwnd, caret_position);
+        let caret_rect = events::caret_rect_from_bounds(bounds, self.state.scale_factor.get());
+        self.inner.update_ime_position(self.inner.hwnd, caret_rect);
     }
 
     fn show_window_menu(&self, position: Point<Pixels>) {
@@ -2325,6 +2318,39 @@ mod tests {
     use std::{cell::Cell, path::PathBuf, time::Duration};
     use windows::Win32::UI::Shell::HDROP;
     use windows::Win32::UI::WindowsAndMessaging::{HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON};
+
+    #[test]
+    fn ime_position_excludes_the_caret_rect() {
+        let bounds = Bounds::new(gpui::point(px(10.), px(20.)), gpui::size(px(2.), px(16.)));
+        let caret = super::events::caret_rect_from_bounds(bounds, 1.5);
+        assert_eq!(
+            (caret.left, caret.top, caret.right, caret.bottom),
+            (15, 30, 18, 54)
+        );
+
+        let (composition, candidate) = super::events::ime_position_forms(caret);
+        use windows::Win32::UI::Input::Ime::{CFS_EXCLUDE, CFS_POINT};
+
+        assert_eq!(composition.dwStyle, CFS_POINT);
+        assert_eq!(
+            (composition.ptCurrentPos.x, composition.ptCurrentPos.y),
+            (15, 30)
+        );
+        assert_eq!(candidate.dwStyle, CFS_EXCLUDE);
+        assert_eq!(
+            (candidate.ptCurrentPos.x, candidate.ptCurrentPos.y),
+            (15, 54)
+        );
+        assert_eq!(
+            (
+                candidate.rcArea.left,
+                candidate.rcArea.top,
+                candidate.rcArea.right,
+                candidate.rcArea.bottom
+            ),
+            (15, 30, 18, 54)
+        );
+    }
 
     #[test]
     fn registry_skips_a_window_destroyed_during_dispatch() -> anyhow::Result<()> {
