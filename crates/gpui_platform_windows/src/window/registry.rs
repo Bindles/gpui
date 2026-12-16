@@ -13,11 +13,10 @@ use parking_lot::RwLock;
 use smallvec::SmallVec;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
-    Graphics::Gdi::{RDW_INVALIDATE, RedrawWindow},
     UI::WindowsAndMessaging::PostMessageW,
 };
 
-use crate::messages::WM_GPUI_PRESENTABILITY_CHANGED;
+use crate::messages::{WM_GPUI_PRESENTABILITY_CHANGED, WM_GPUI_REQUEST_FRAME};
 use crate::window::{WindowsWindowInner, is_window_presentable};
 use crate::wrapper::SafeHwnd;
 
@@ -51,6 +50,7 @@ impl WindowRegistry {
         vsync.push(VsyncWindow {
             handle: hwnd.into(),
             frame_signal: window.state.frame_signal.clone(),
+            frame_requested: window.state.frame_requested.clone(),
             presentable: AtomicBool::new(false),
         });
         Ok(())
@@ -108,6 +108,7 @@ pub(crate) struct VsyncWindows {
 struct VsyncWindow {
     handle: SafeHwnd,
     frame_signal: Arc<PlatformFrameSignal>,
+    frame_requested: Arc<AtomicBool>,
     presentable: AtomicBool,
 }
 
@@ -147,10 +148,26 @@ impl VsyncWindows {
             if let Some(signal_at) = signal_at {
                 window.frame_signal.record(signal_at, signal_source);
             }
-            // SAFETY: The HWND remains registered and invalidation does not force synchronous paint.
-            unsafe { RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE) }
-                .ok()
-                .log_err();
+            // Post a normal message instead of invalidating for WM_PAINT, which Windows only
+            // synthesizes when the thread's message queue is idle. Under sustained input or
+            // background notifies, WM_PAINT can be starved for seconds. Coalesce ticks until the
+            // UI thread starts handling the request.
+            if !window.frame_requested.swap(true, Ordering::AcqRel) {
+                // SAFETY: The read lock keeps the HWND registered. PostMessageW does not block
+                // and the message carries no pointers.
+                let result = unsafe {
+                    PostMessageW(
+                        Some(hwnd),
+                        WM_GPUI_REQUEST_FRAME,
+                        WPARAM(self.validation_number),
+                        LPARAM(0),
+                    )
+                };
+                if let Err(err) = result {
+                    window.frame_requested.store(false, Ordering::Release);
+                    log::error!("Failed to request a frame for {hwnd:?}: {err}");
+                }
+            }
         }
     }
 }

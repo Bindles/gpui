@@ -10,7 +10,7 @@ use std::{
     path::PathBuf,
     rc::{Rc, Weak},
     str::FromStr,
-    sync::{Arc, Once},
+    sync::{Arc, Once, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 
@@ -166,6 +166,9 @@ struct WindowsWindowState {
 
     callbacks: Callbacks,
     frame_signal: Arc<PlatformFrameSignal>,
+    /// Whether the vsync thread has posted a `WM_GPUI_REQUEST_FRAME` that the UI
+    /// thread has not started handling yet.
+    frame_requested: Arc<AtomicBool>,
     input_handler: Cell<Option<PlatformInputHandler>>,
     ime_enabled: Cell<bool>,
     pending_surrogate: Cell<Option<u16>>,
@@ -261,6 +264,7 @@ impl WindowsWindowState {
             min_size,
             callbacks,
             frame_signal: Arc::new(PlatformFrameSignal::new()),
+            frame_requested: Arc::new(AtomicBool::new(false)),
             input_handler: Cell::new(input_handler),
             ime_enabled: Cell::new(true),
             pending_surrogate: Cell::new(pending_surrogate),
@@ -2325,6 +2329,96 @@ mod tests {
     use std::{cell::Cell, path::PathBuf, time::Duration};
     use windows::Win32::UI::Shell::HDROP;
     use windows::Win32::UI::WindowsAndMessaging::{HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON};
+
+    #[test]
+    fn vsync_frame_requests_are_coalesced_posted_messages() -> anyhow::Result<()> {
+        use crate::messages::WM_GPUI_REQUEST_FRAME;
+        use gpui::{FrameRequestSource, WindowBounds};
+        use std::rc::Rc;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SW_HIDE, SW_SHOWNA, ShowWindow,
+        };
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |_cx, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let vsync = inner.resources.registry.vsync_windows().upgrade().unwrap();
+                let frames = Rc::new(Cell::new(0));
+                let original = inner.state.callbacks.request_frame.take();
+                inner.state.callbacks.request_frame.set(Some(Box::new({
+                    let frames = frames.clone();
+                    move |_| frames.set(frames.get() + 1)
+                })));
+                // SAFETY: Show the test's own live HWND without activating it.
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOWNA);
+                }
+                anyhow::ensure!(
+                    super::is_window_presentable(hwnd),
+                    "shown test window is not presentable"
+                );
+                let mut msg = MSG::default();
+                // SAFETY: Drain this test window's show-time messages on its UI thread.
+                while unsafe { PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE) }.as_bool() {
+                    unsafe { DispatchMessageW(&msg) };
+                }
+                frames.set(0);
+
+                vsync.request_frames(None, FrameRequestSource::NativeCallback);
+                vsync.request_frames(None, FrameRequestSource::NativeCallback);
+                let mut requests = 0;
+                // SAFETY: Dispatch only this test's frame-request message on its UI thread.
+                while unsafe {
+                    PeekMessageW(
+                        &mut msg,
+                        Some(hwnd),
+                        WM_GPUI_REQUEST_FRAME,
+                        WM_GPUI_REQUEST_FRAME,
+                        PM_REMOVE,
+                    )
+                }
+                .as_bool()
+                {
+                    unsafe { DispatchMessageW(&msg) };
+                    requests += 1;
+                }
+                anyhow::ensure!(
+                    requests == 1,
+                    "posted {requests} frame requests for two ticks"
+                );
+                anyhow::ensure!(frames.get() == 1, "ran {} frame callbacks", frames.get());
+
+                vsync.request_frames(None, FrameRequestSource::NativeCallback);
+                // SAFETY: Dispatch the next frame-request message on its UI thread.
+                anyhow::ensure!(
+                    unsafe {
+                        PeekMessageW(
+                            &mut msg,
+                            Some(hwnd),
+                            WM_GPUI_REQUEST_FRAME,
+                            WM_GPUI_REQUEST_FRAME,
+                            PM_REMOVE,
+                        )
+                    }
+                    .as_bool(),
+                    "no frame request posted after handling the first"
+                );
+                unsafe { DispatchMessageW(&msg) };
+                anyhow::ensure!(frames.get() == 2, "ran {} frame callbacks", frames.get());
+
+                inner.state.callbacks.request_frame.set(original);
+                // SAFETY: Hide the test's own HWND without activating it.
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                Ok(())
+            },
+        )?
+    }
 
     #[test]
     fn registry_skips_a_window_destroyed_during_dispatch() -> anyhow::Result<()> {
