@@ -656,6 +656,9 @@ impl WindowsWindowInner {
     }
 
     fn show_initially(&self) {
+        if self.destroyed.get() {
+            return;
+        }
         let Some(show) = self.state.pending_show.take() else {
             return;
         };
@@ -1097,14 +1100,20 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn activate(&self) {
-        let hwnd = self.inner.hwnd;
         let this = self.inner.clone();
         self.inner
             .resources
             .executor
             .spawn(async move {
+                if this.destroyed.get() {
+                    return;
+                }
                 this.show_initially();
+                if this.destroyed.get() {
+                    return;
+                }
 
+                let hwnd = this.hwnd;
                 unsafe {
                     // If the window is minimized, restore it.
                     if IsIconic(hwnd).as_bool() {
@@ -1124,14 +1133,17 @@ impl PlatformWindow for WindowsWindow {
             return;
         }
 
-        let hwnd = self.inner.hwnd;
+        let this = self.inner.clone();
         self.inner
             .resources
             .executor
             .spawn(async move {
+                if this.destroyed.get() {
+                    return;
+                }
                 let info = FLASHWINFO {
                     cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
-                    hwnd,
+                    hwnd: this.hwnd,
                     dwFlags: FLASHW_ALL,
                     uCount: 1,
                     dwTimeout: 0,
@@ -1182,12 +1194,15 @@ impl PlatformWindow for WindowsWindow {
             self.state.pending_show.set(Some(SW_SHOWMINNOACTIVE));
             return;
         }
-        let hwnd = self.inner.hwnd;
+        let this = self.inner.clone();
         self.inner
             .resources
             .executor
             .spawn(async move {
-                unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE).ok().log_err() };
+                if this.destroyed.get() {
+                    return;
+                }
+                unsafe { ShowWindowAsync(this.hwnd, SW_MINIMIZE).ok().log_err() };
             })
             .detach();
     }
@@ -2325,6 +2340,35 @@ mod tests {
     use std::{cell::Cell, path::PathBuf, time::Duration};
     use windows::Win32::UI::Shell::HDROP;
     use windows::Win32::UI::WindowsAndMessaging::{HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON};
+
+    #[test]
+    fn activation_task_ignores_a_destroyed_window() -> anyhow::Result<()> {
+        use gpui::WindowBounds;
+        use std::rc::Rc;
+        use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                inner.state.pending_show.set(Some(SW_HIDE));
+                cx.update(|window, _| window.activate_window()).unwrap();
+                // Simulate the window being destroyed before the queued activation runs.
+                inner.destroyed.set(true);
+                cx.foreground_executor().spawn(async {}).await;
+                anyhow::ensure!(
+                    inner.state.pending_show.get().is_some(),
+                    "activation showed a destroyed window"
+                );
+                inner.state.pending_show.set(None);
+                inner.destroyed.set(false);
+                Ok(())
+            },
+        )?
+    }
 
     #[test]
     fn registry_skips_a_window_destroyed_during_dispatch() -> anyhow::Result<()> {
