@@ -19,7 +19,6 @@ use std::{
 
 const VARIABLE_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestVariable.ttf");
 /// A weight axis from 100 to 900 and no named instances; covers "m" and "l".
-#[cfg(not(target_os = "windows"))]
 const WEIGHT_AXIS_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestWeightAxis.ttf");
 const IBM_PLEX: &[u8] =
     include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
@@ -186,10 +185,6 @@ fn variable_font_draws_bold_with_its_bold_instance() -> Result<()> {
 }
 
 /// A variable font is drawn at a weight between its named instances.
-///
-/// DirectWrite provides only a variable font's named instances, so this doesn't hold on Windows
-/// until #420.
-#[cfg(not(target_os = "windows"))]
 #[test]
 fn variable_font_draws_weights_between_its_named_instances() -> Result<()> {
     let text_system = gpui_platform::current_text_system();
@@ -213,10 +208,6 @@ fn variable_font_draws_weights_between_its_named_instances() -> Result<()> {
 }
 
 /// A variable font without named instances is drawn at the requested weight.
-///
-/// DirectWrite provides only a variable font's named instances, so this doesn't hold on Windows
-/// until #420.
-#[cfg(not(target_os = "windows"))]
 #[test]
 fn variable_font_without_named_instances_draws_the_requested_weight() -> Result<()> {
     let text_system = gpui_platform::current_text_system();
@@ -241,7 +232,6 @@ fn variable_font_without_named_instances_draws_the_requested_weight() -> Result<
 
 /// Text laid out in a variable font is drawn at the requested weight, not only the glyphs looked
 /// up in it directly.
-#[cfg(not(target_os = "windows"))]
 #[test]
 fn variable_font_lays_out_text_at_the_requested_weight() -> Result<()> {
     let text_system = gpui_platform::current_text_system();
@@ -1520,10 +1510,9 @@ fn fallback_fonts_follow_a_weight_the_font_lacks() -> Result<()> {
 
 /// A variable fallback font is drawn at the requested weight when the font lacks it.
 ///
-/// DirectWrite provides only a variable font's named instances, and Core Text draws a fallback
-/// font at the weight of the font it falls back from, so this holds only for cosmic-text, used on
-/// Linux and the web, until #418 and #420.
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+/// Core Text draws a fallback font at the weight of the font it falls back from, so this isn't
+/// checked on macOS until #418.
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn variable_fallback_fonts_draw_a_weight_the_font_lacks() -> Result<()> {
     let text_system = gpui_platform::current_text_system();

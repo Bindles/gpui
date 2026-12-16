@@ -1,0 +1,1 @@
+gpui_renderer_d3d11: A dropped renderer now unbinds its render targets, shaders, constant buffers and shader resource views from the shared device context and flushes it, so a closed window's GPU memory is released even when no other window presents.

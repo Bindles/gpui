@@ -342,6 +342,87 @@ mod tests {
     }
 
     #[test]
+    fn dropping_a_renderer_unbinds_its_resources_from_the_shared_context() -> Result<()> {
+        use gpui::{BorderStyle, Bounds, ContentMask, Corners, Edges, Point, Quad};
+        use windows::Win32::Graphics::Direct3D11::{
+            ID3D11Buffer, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11ShaderResourceView,
+            ID3D11VertexShader,
+        };
+
+        let devices = DirectXDevices::new()?;
+        let mut renderer =
+            D3D11Renderer::new_offscreen(&devices, headless_font_rendering_params())?;
+        renderer.try_resize(device_size(32, 32))?;
+        let bounds = Bounds {
+            origin: Point {
+                x: 0.0.into(),
+                y: 0.0.into(),
+            },
+            size: gpui::Size {
+                width: 32.0.into(),
+                height: 32.0.into(),
+            },
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(Quad {
+            order: 0,
+            border_style: BorderStyle::Solid,
+            bounds,
+            content_mask: ContentMask { bounds },
+            background: gpui::red().into(),
+            border_color: gpui::red(),
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+        });
+        scene.finish();
+        renderer.render(&scene, CLEAR_COLOR)?;
+
+        let context = &devices.device_context;
+        let mut bound_targets = [None];
+        unsafe { context.OMGetRenderTargets(Some(&mut bound_targets), None) };
+        assert!(bound_targets[0].is_some());
+        let mut bound_shader = None;
+        let mut instance_count = 0;
+        // SAFETY: `bound_shader` and `instance_count` are valid out-pointers.
+        unsafe { context.VSGetShader(&mut bound_shader, None, Some(&mut instance_count)) };
+        assert!(bound_shader.is_some());
+        drop(bound_shader);
+
+        drop(renderer);
+
+        let mut targets: [Option<ID3D11RenderTargetView>; 1] = [None];
+        let mut depth = None;
+        // SAFETY: The arrays and out-pointers are valid for the duration of the calls.
+        unsafe {
+            context.OMGetRenderTargets(Some(&mut targets), Some(&mut depth));
+        }
+        assert!(targets[0].is_none());
+        assert!(depth.is_none());
+        let mut vs_resources: [Option<ID3D11ShaderResourceView>; 4] = [None, None, None, None];
+        let mut ps_resources: [Option<ID3D11ShaderResourceView>; 4] = [None, None, None, None];
+        let mut vs_buffers: [Option<ID3D11Buffer>; 2] = [None, None];
+        let mut ps_buffers: [Option<ID3D11Buffer>; 1] = [None];
+        let mut vs_shader: Option<ID3D11VertexShader> = None;
+        let mut ps_shader: Option<ID3D11PixelShader> = None;
+        // SAFETY: The arrays and out-pointers are valid for the duration of the calls.
+        unsafe {
+            context.VSGetShaderResources(0, Some(&mut vs_resources));
+            context.PSGetShaderResources(0, Some(&mut ps_resources));
+            context.VSGetConstantBuffers(0, Some(&mut vs_buffers));
+            context.PSGetConstantBuffers(0, Some(&mut ps_buffers));
+            context.VSGetShader(&mut vs_shader, None, Some(&mut instance_count));
+            context.PSGetShader(&mut ps_shader, None, Some(&mut instance_count));
+        }
+        assert!(vs_resources.iter().all(Option::is_none));
+        assert!(ps_resources.iter().all(Option::is_none));
+        assert!(vs_buffers.iter().all(Option::is_none));
+        assert!(ps_buffers.iter().all(Option::is_none));
+        assert!(vs_shader.is_none());
+        assert!(ps_shader.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn headless_renderer_reuses_target_for_same_size() -> Result<()> {
         let mut renderer = D3D11HeadlessRenderer::new()?;
 

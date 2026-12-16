@@ -1,0 +1,1 @@
+gpui_platform_windows: A window opened with saved bounds that straddle two monitors now reopens at those bounds instead of that display's default bounds. GPUI now checks the bounds against a display by intersection, matching how Windows assigns a window to a monitor.

@@ -117,6 +117,44 @@ pub struct D3D11Renderer {
     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
     /// meaning we lost all the allocated gpu textures and scene resources.
     skip_draws: bool,
+
+    /// Declared last so it drops after the renderer's GPU resources. Unbinding
+    /// them from the shared context and flushing lets D3D11 release their
+    /// memory even when no other window presents.
+    flush_on_drop: FlushOnDrop,
+}
+
+struct FlushOnDrop(ID3D11DeviceContext);
+
+impl FlushOnDrop {
+    fn new(device_context: &ID3D11DeviceContext) -> Self {
+        Self(device_context.clone())
+    }
+}
+
+impl Drop for FlushOnDrop {
+    fn drop(&mut self) {
+        // SAFETY: The context belongs to the device shared by all renderers. Each
+        // draw binds the state it needs, so clearing this renderer's bindings is safe.
+        unsafe {
+            self.0.OMSetRenderTargets(None, None);
+            // Slots 0-3 cover the atlas textures, instance buffers, path curves
+            // and path paints bound by the vertex and pixel stages.
+            let no_shader_resources: [Option<ID3D11ShaderResourceView>; 4] =
+                [None, None, None, None];
+            self.0.VSSetShaderResources(0, Some(&no_shader_resources));
+            self.0.PSSetShaderResources(0, Some(&no_shader_resources));
+            let no_vs_constant_buffers: [Option<ID3D11Buffer>; 2] = [None, None];
+            self.0
+                .VSSetConstantBuffers(0, Some(&no_vs_constant_buffers));
+            let no_ps_constant_buffers: [Option<ID3D11Buffer>; 1] = [None];
+            self.0
+                .PSSetConstantBuffers(0, Some(&no_ps_constant_buffers));
+            self.0.VSSetShader(None, None);
+            self.0.PSSetShader(None, None);
+            self.0.Flush();
+        }
+    }
 }
 
 /// Direct3D objects
@@ -269,6 +307,7 @@ impl D3D11Renderer {
         let pipelines = DirectXRenderPipelines::new(&devices.device)
             .context("Creating DirectX render pipelines")?;
         let direct_composition = create_direct_composition(&devices, &resources, target)?;
+        let flush_on_drop = FlushOnDrop::new(&devices.device_context);
 
         Ok(Self {
             target,
@@ -283,6 +322,7 @@ impl D3D11Renderer {
             width: 1,
             height: 1,
             skip_draws: false,
+            flush_on_drop,
         })
     }
 
@@ -453,6 +493,7 @@ impl D3D11Renderer {
                 resources.depth_stencil_view.as_ref(),
             );
         }
+        self.flush_on_drop = FlushOnDrop::new(&devices.device_context);
         self.devices = Some(devices);
         self.resources = Some(resources);
         self.globals = globals;

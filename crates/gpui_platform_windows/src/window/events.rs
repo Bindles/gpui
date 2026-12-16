@@ -71,7 +71,7 @@ impl WindowsWindowInner {
             WM_ACTIVATE => self.handle_activate_msg(wparam),
             WM_CREATE => self.handle_create_msg(handle),
             WM_MOVE => self.handle_move_msg(handle),
-            WM_SIZE => self.handle_size_msg(wparam),
+            WM_SIZE => self.handle_size_msg(handle, wparam),
             WM_GETMINMAXINFO => self.handle_get_min_max_info_msg(lparam),
             WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
             WM_EXITSIZEMOVE | WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
@@ -182,7 +182,7 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    fn handle_size_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
+    fn handle_size_msg(self: &Rc<Self>, handle: HWND, wparam: WPARAM) -> Option<isize> {
         // Minimizing and restoring both arrive as `WM_SIZE`; the deferred report
         // reads `IsIconic` at delivery, so one call covers both directions.
         self.report_visibility();
@@ -206,6 +206,9 @@ impl WindowsWindowInner {
         }
 
         self.handle_size_change(should_resize_renderer);
+        // A resize that keeps the top-left corner in place sends WM_SIZE without
+        // WM_MOVE, but it can still move most of the window onto another monitor.
+        self.reconcile_display(handle);
         Some(0)
     }
 
@@ -280,6 +283,10 @@ impl WindowsWindowInner {
     }
 
     fn handle_destroy_msg(&self) -> Option<isize> {
+        // Owned windows can be destroyed by Windows without going through
+        // WindowsWindow::drop, and OLE keeps its IDropTarget handler alive
+        // until RevokeDragDrop runs. Revoke while the HWND is still valid.
+        self.revoke_drag_drop();
         self.destroyed.set(true);
         // Windows also destroys owned windows when their owner is destroyed.
         self.unregister();
