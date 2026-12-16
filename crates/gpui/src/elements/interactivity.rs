@@ -2102,10 +2102,12 @@ impl Interactivity {
                 let style = self.compute_style_internal(None, element_state.as_mut(), window, cx);
 
                 if let Some(element_state) = element_state.as_mut() {
-                    if let Some(clicked_state) = element_state.clicked_state.as_ref() {
-                        let clicked_state = clicked_state.borrow();
-                        self.active = Some(clicked_state.element);
-                    }
+                    self.active = Some(
+                        element_state
+                            .clicked_state
+                            .as_ref()
+                            .is_some_and(|clicked_state| clicked_state.borrow().element),
+                    );
                     if self.hover_style.is_some() || self.group_hover_style.is_some() {
                         element_state
                             .hover_state
@@ -2727,10 +2729,17 @@ impl Interactivity {
                     .get_or_insert_with(Default::default)
                     .clone();
 
-                let clicked_state = element_state
-                    .clicked_state
-                    .get_or_insert_with(Default::default)
-                    .clone();
+                let clicked_state =
+                    if self.active_style.is_some() || self.group_active_style.is_some() {
+                        Some(
+                            element_state
+                                .clicked_state
+                                .get_or_insert_with(Default::default)
+                                .clone(),
+                        )
+                    } else {
+                        None
+                    };
 
                 window.on_mouse_event({
                     let pending_mouse_down = pending_mouse_down.clone();
@@ -2762,7 +2771,9 @@ impl Interactivity {
                             && let Some(listener) = drag_listener.take()
                             && mouse_down.button == MouseButton::Left
                         {
-                            *clicked_state.borrow_mut() = ElementClickedState::default();
+                            if let Some(clicked_state) = clicked_state.as_ref() {
+                                *clicked_state.borrow_mut() = ElementClickedState::default();
+                            }
                             let cursor_offset = event.position - hitbox.origin;
                             let drag = (listener.render)(
                                 listener.value.as_ref(),
@@ -3014,43 +3025,45 @@ impl Interactivity {
                 );
             }
 
-            // We unconditionally bind both the mouse up and mouse down active state handlers
-            // Because we might not get a chance to render a frame before the mouse up event arrives.
-            let active_state = element_state
-                .clicked_state
-                .get_or_insert_with(Default::default)
-                .clone();
+            // Bind both active state handlers when there is an active style to
+            // apply, because we might not get to render a frame before mouse up.
+            if self.active_style.is_some() || self.group_active_style.is_some() {
+                let active_state = element_state
+                    .clicked_state
+                    .get_or_insert_with(Default::default)
+                    .clone();
 
-            {
-                let active_state = active_state.clone();
-                window.on_mouse_event(move |_: &MouseUpEvent, phase, window, _cx| {
-                    if phase == DispatchPhase::Capture && active_state.borrow().is_clicked() {
-                        *active_state.borrow_mut() = ElementClickedState::default();
-                        window.refresh();
-                    }
-                });
-            }
-
-            {
-                let active_group_hitbox = self
-                    .group_active_style
-                    .as_ref()
-                    .and_then(|group_active| GroupHitboxes::get(&group_active.group, cx));
-                let hitbox = hitbox.clone();
-                window.on_mouse_event(move |_: &MouseDownEvent, phase, window, _cx| {
-                    if phase == DispatchPhase::Bubble && !window.default_prevented() {
-                        let group_hovered = active_group_hitbox
-                            .is_some_and(|group_hitbox_id| group_hitbox_id.is_hovered(window));
-                        let element_hovered = hitbox.is_hovered(window);
-                        if group_hovered || element_hovered {
-                            *active_state.borrow_mut() = ElementClickedState {
-                                group: group_hovered,
-                                element: element_hovered,
-                            };
+                {
+                    let active_state = active_state.clone();
+                    window.on_mouse_event(move |_: &MouseUpEvent, phase, window, _cx| {
+                        if phase == DispatchPhase::Capture && active_state.borrow().is_clicked() {
+                            *active_state.borrow_mut() = ElementClickedState::default();
                             window.refresh();
                         }
-                    }
-                });
+                    });
+                }
+
+                {
+                    let active_group_hitbox = self
+                        .group_active_style
+                        .as_ref()
+                        .and_then(|group_active| GroupHitboxes::get(&group_active.group, cx));
+                    let hitbox = hitbox.clone();
+                    window.on_mouse_event(move |_: &MouseDownEvent, phase, window, _cx| {
+                        if phase == DispatchPhase::Bubble && !window.default_prevented() {
+                            let group_hovered = active_group_hitbox
+                                .is_some_and(|group_hitbox_id| group_hitbox_id.is_hovered(window));
+                            let element_hovered = hitbox.is_hovered(window);
+                            if group_hovered || element_hovered {
+                                *active_state.borrow_mut() = ElementClickedState {
+                                    group: group_hovered,
+                                    element: element_hovered,
+                                };
+                                window.refresh();
+                            }
+                        }
+                    });
+                }
             }
         }
     }
@@ -3298,11 +3311,10 @@ impl Interactivity {
             style.mouse_cursor = cursor_style;
         }
 
-        if let Some(element_state) = element_state {
-            let clicked_state = element_state
-                .clicked_state
-                .get_or_insert_with(Default::default)
-                .borrow();
+        if let Some(element_state) = element_state
+            && let Some(clicked_state) = element_state.clicked_state.as_ref()
+        {
+            let clicked_state = clicked_state.borrow();
             if clicked_state.group
                 && let Some(group) = self.group_active_style.as_ref()
             {
@@ -6071,6 +6083,42 @@ mod tests {
             assert_eq!(handle.offset(), expected.map(px));
             assert_eq!(cx.debug_bounds("content").unwrap().origin, expected.map(px));
         }
+    }
+
+    fn clicked_state_count(window: &Window) -> usize {
+        window
+            .rendered_frame
+            .element_states
+            .values()
+            .filter_map(|state| {
+                state
+                    .inner
+                    .downcast_ref::<Option<InteractiveElementState>>()
+            })
+            .filter_map(|state| state.as_ref())
+            .filter(|state| state.clicked_state.is_some())
+            .count()
+    }
+
+    #[gpui::test]
+    fn divs_without_active_style_do_not_insert_clicked_state(cx: &mut TestAppContext) {
+        struct View;
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .child(div().id("plain").size(px(10.)))
+                    .child(div().id("hover-only").size(px(10.)).hover(|style| style))
+                    .child(div().id("click-only").size(px(10.)).on_click(|_, _, _| {}))
+            }
+        }
+
+        let window = AnyWindowHandle::from(cx.add_window(|_, _| View));
+        cx.update_window(window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(clicked_state_count(window), 0);
+        })
+        .unwrap();
     }
 
     #[gpui::test]
