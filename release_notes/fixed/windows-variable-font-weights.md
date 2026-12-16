@@ -1,0 +1,1 @@
+gpui_platform_windows: Variable fonts are drawn at the requested weight on their `wght` axis, including weights between named instances and fonts without named instances. Fallback fonts are drawn at the weight of the text that falls back. DirectWrite previously drew only named instances, or the default weight with simulated bold for heavy weights.

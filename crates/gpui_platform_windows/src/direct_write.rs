@@ -77,6 +77,8 @@ struct FontInfo {
     features: IDWriteTypography,
     fallbacks: Option<IDWriteFontFallback>,
     font_collection: IDWriteFontCollection1,
+    requested_weight: FontWeight,
+    axis_values: SmallVec<[DWRITE_FONT_AXIS_VALUE; 4]>,
 }
 
 pub(crate) struct DirectWriteTextSystem {
@@ -300,6 +302,73 @@ impl PlatformTextSystem for DirectWriteTextSystem {
 }
 
 impl DirectWriteState {
+    /// Returns the cached font for a face DirectWrite used to shape a glyph run.
+    ///
+    /// The face may be one DirectWrite created from the layout's axis values
+    /// rather than the exact object created by `font_id`, so equality of the
+    /// face is checked when the pointer cache misses.
+    fn font_id_for_face(
+        &mut self,
+        components: &DirectWriteComponents,
+        font_face: &IDWriteFontFace3,
+        locale: &HSTRING,
+        requested_weight: Option<FontWeight>,
+    ) -> Option<FontId> {
+        let original_key = font_face.cast::<IUnknown>().ok()?.as_raw().addr();
+        if let Some(&font_id) = self.font_info_cache.get(&original_key)
+            && requested_weight
+                .is_none_or(|weight| self.fonts[font_id.0].requested_weight == weight)
+            && faces_equal(&self.fonts[font_id.0].font_face, font_face)
+        {
+            return Some(font_id);
+        }
+
+        // DirectWrite picks a fallback face from the primary run's matched face,
+        // which can be a named instance instead of the requested weight.
+        // Instantiate the fallback face at the weight its run requested instead.
+        let adjusted_face =
+            requested_weight.and_then(|weight| variable_font_face(font_face, weight));
+        let (font_face, requested_weight) = match &adjusted_face {
+            Some((face, axis_values)) => {
+                let weight = axis_values
+                    .iter()
+                    .find(|value| value.axisTag == DWRITE_FONT_AXIS_TAG_WEIGHT)
+                    .map(|value| FontWeight(value.value))
+                    .or(requested_weight);
+                (face, weight)
+            }
+            None => (font_face, requested_weight),
+        };
+        let font_face_key = font_face.cast::<IUnknown>().ok()?.as_raw().addr();
+        if let Some(&font_id) = self.font_info_cache.get(&font_face_key)
+            && faces_equal(&self.fonts[font_id.0].font_face, font_face)
+        {
+            return Some(font_id);
+        }
+        if let Some(index) = self
+            .fonts
+            .iter()
+            .position(|info| faces_equal(&info.font_face, font_face))
+        {
+            let font_id = FontId(index);
+            self.font_info_cache.insert(font_face_key, font_id);
+            return Some(font_id);
+        }
+        // In some circumstances, we might be served a FontFace that we did not
+        // create ourselves, usually Segoe UI Symbol. Create a font from it and
+        // cache it accordingly.
+        let font = match requested_weight {
+            Some(weight) => font_face_to_font_at_weight(font_face, weight, locale)?,
+            None => font_face_to_font(font_face, locale)?,
+        };
+        let font_id = match self.font_to_font_id.get(&font) {
+            Some(&font_id) => font_id,
+            None => self.select_and_cache_font(components, &font)?,
+        };
+        self.font_info_cache.insert(font_face_key, font_id);
+        Some(font_id)
+    }
+
     /// Reports the graphemes of `layout` that fell back to the `.notdef` glyph, which DirectWrite
     /// shapes once no font in the fallback chain covers a character.
     fn report_missing_glyphs(&self, text: &str, font_runs: &[FontRun], layout: &LineLayout) {
@@ -333,6 +402,7 @@ impl DirectWriteState {
         excluded: &[FontId],
     ) -> Option<FontId> {
         let base = self.fonts.get(font_id.0)?;
+        let requested_weight = base.requested_weight;
         let mut text = [0; 2];
         let len = character.encode_utf16(&mut text).len() as u32;
         let source: IDWriteTextAnalysisSource = FallbackAnalysisSource {
@@ -370,7 +440,12 @@ impl DirectWriteState {
             // SAFETY: `font` is a live mapped font and the face reference is
             // compared only with references obtained from live cached faces.
             unsafe {
-                let face: IDWriteFontFace3 = font.CreateFontFace().log_err()?.cast().log_err()?;
+                let base_face: IDWriteFontFace3 =
+                    font.CreateFontFace().log_err()?.cast().log_err()?;
+                let (face, axis_values) = match variable_font_face(&base_face, requested_weight) {
+                    Some((face, axis_values)) => (face, axis_values),
+                    None => (base_face, SmallVec::new()),
+                };
                 let reference = face.GetFontFaceReference().log_err()?;
                 for id in std::iter::once(&font_id).chain(excluded) {
                     let Some(info) = self.fonts.get(id.0) else {
@@ -381,19 +456,29 @@ impl DirectWriteState {
                         return None;
                     }
                 }
-                Some((font, face))
+                Some((font, face, axis_values))
             }
         };
-        let (font, font_face) = base.fallbacks.as_ref().and_then(map).or_else(|| {
-            // SAFETY: The factory remains live while obtaining the system fallback.
-            let fallback = unsafe { components.factory.GetSystemFontFallback() }.log_err()?;
-            map(&fallback)
-        })?;
+        let (font, font_face, axis_values) =
+            base.fallbacks.as_ref().and_then(map).or_else(|| {
+                // SAFETY: The factory remains live while obtaining the system fallback.
+                let fallback = unsafe { components.factory.GetSystemFontFallback() }.log_err()?;
+                map(&fallback)
+            })?;
 
         let key = font_face.cast::<IUnknown>().log_err()?.as_raw().addr();
         if let Some(&id) = self.font_info_cache.get(&key)
             && self.fonts[id.0].font_face == font_face
         {
+            return Some(id);
+        }
+        if let Some(index) = self
+            .fonts
+            .iter()
+            .position(|info| faces_equal(&info.font_face, &font_face))
+        {
+            let id = FontId(index);
+            self.font_info_cache.insert(key, id);
             return Some(id);
         }
         // SAFETY: The mapped font's family and collection are live COM objects.
@@ -414,6 +499,8 @@ impl DirectWriteState {
                 features,
                 fallbacks: None,
                 font_collection,
+                requested_weight,
+                axis_values,
             },
             key,
         ))
@@ -642,7 +729,11 @@ impl DirectWriteState {
         for index in 0..total_number {
             let res = maybe!({
                 let font_face_ref = unsafe { font.GetFontFaceReference(index).log_err()? };
-                let font_face = unsafe { font_face_ref.CreateFontFace().log_err()? };
+                let base_face = unsafe { font_face_ref.CreateFontFace().log_err()? };
+                let (font_face, axis_values) = match variable_font_face(&base_face, weight) {
+                    Some((font_face, axis_values)) => (font_face, axis_values),
+                    None => (base_face, SmallVec::new()),
+                };
                 let direct_write_features =
                     Self::generate_font_features(factory, features).log_err()?;
                 let fallbacks = fallbacks.as_ref().and_then(|fallbacks| {
@@ -662,6 +753,8 @@ impl DirectWriteState {
                     features: direct_write_features,
                     fallbacks,
                     font_collection: collection.clone(),
+                    requested_weight: weight,
+                    axis_values,
                 };
                 Some(font_info)
             });
@@ -790,6 +883,7 @@ impl DirectWriteState {
 
             let mut utf8_offset = 0usize;
             let mut utf16_offset = 0u32;
+            let mut font_run_weights: SmallVec<[(u32, u32, FontWeight); 4]> = SmallVec::new();
             let text_layout = {
                 let first_run = &font_runs[0];
                 let font_info = &self.fonts[first_run.font_id.0];
@@ -799,7 +893,7 @@ impl DirectWriteState {
                     .CreateTextFormat(
                         &font_info.font_family_h,
                         collection,
-                        font_info.font_face.GetWeight(),
+                        font_weight_to_dwrite(font_info.requested_weight),
                         font_info.font_face.GetStyle(),
                         DWRITE_FONT_STRETCH_NORMAL,
                         font_size.as_f32(),
@@ -836,6 +930,16 @@ impl DirectWriteState {
                     length: current_text_utf16_length,
                 };
                 layout.SetTypography(&font_info.features, text_range)?;
+                if !font_info.axis_values.is_empty()
+                    && let Ok(layout4) = layout.cast::<IDWriteTextLayout4>()
+                {
+                    layout4.SetFontAxisValues(&font_info.axis_values, text_range)?;
+                }
+                font_run_weights.push((
+                    text_range.startPosition,
+                    text_range.startPosition + text_range.length,
+                    font_info.requested_weight,
+                ));
                 utf16_offset += current_text_utf16_length;
 
                 layout
@@ -871,6 +975,11 @@ impl DirectWriteState {
                     startPosition: utf16_offset,
                     length: current_text_utf16_length,
                 };
+                font_run_weights.push((
+                    text_range.startPosition,
+                    text_range.startPosition + text_range.length,
+                    font_info.requested_weight,
+                ));
                 utf16_offset += current_text_utf16_length;
                 text_layout.SetFontCollection(collection, text_range)?;
                 text_layout.SetFontFamilyName(&font_info.font_family_h, text_range)?;
@@ -881,8 +990,16 @@ impl DirectWriteState {
                 };
                 text_layout.SetFontSize(font_size, text_range)?;
                 text_layout.SetFontStyle(font_info.font_face.GetStyle(), text_range)?;
-                text_layout.SetFontWeight(font_info.font_face.GetWeight(), text_range)?;
+                text_layout.SetFontWeight(
+                    font_weight_to_dwrite(font_info.requested_weight),
+                    text_range,
+                )?;
                 text_layout.SetTypography(&font_info.features, text_range)?;
+                if !font_info.axis_values.is_empty()
+                    && let Ok(layout4) = text_layout.cast::<IDWriteTextLayout4>()
+                {
+                    layout4.SetFontAxisValues(&font_info.axis_values, text_range)?;
+                }
 
                 break_ligatures = !break_ligatures;
             }
@@ -901,6 +1018,7 @@ impl DirectWriteState {
                 runs: Vec::new(),
                 runs_in_visual_order: true,
                 layout: &text_layout,
+                font_run_weights: &font_run_weights,
                 width: 0.0,
             };
             text_layout.Draw(
@@ -1528,6 +1646,7 @@ struct RendererContext<'t, 'a, 'b> {
     runs: Vec<ShapedRun>,
     runs_in_visual_order: bool,
     layout: &'b IDWriteTextLayout,
+    font_run_weights: &'b [(u32, u32, FontWeight)],
     width: f32,
 }
 
@@ -1646,33 +1765,21 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
             ));
         };
 
-        let font_face_key = font_face.cast::<IUnknown>().unwrap().as_raw().addr();
+        let requested_weight = context
+            .font_run_weights
+            .iter()
+            .find_map(|&(start, end, weight)| {
+                (desc.textPosition >= start && desc.textPosition < end).then_some(weight)
+            });
         let font_id = context
             .text_system
-            .font_info_cache
-            .get(&font_face_key)
-            .copied()
-            // in some circumstances, we might be getting served a FontFace that we did not create ourselves
-            // so create a new font from it and cache it accordingly. The usual culprit here seems to be Segoe UI Symbol
-            .map_or_else(
-                || {
-                    let font = font_face_to_font(font_face, &self.locale)
-                        .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?;
-                    let font_id = match context.text_system.font_to_font_id.get(&font) {
-                        Some(&font_id) => font_id,
-                        None => context
-                            .text_system
-                            .select_and_cache_font(context.components, &font)
-                            .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?,
-                    };
-                    context
-                        .text_system
-                        .font_info_cache
-                        .insert(font_face_key, font_id);
-                    windows::core::Result::Ok(font_id)
-                },
-                Ok,
-            )?;
+            .font_id_for_face(
+                context.components,
+                font_face,
+                &self.locale,
+                requested_weight,
+            )
+            .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?;
 
         if let Some(text) = text {
             // Tabs have layout advances but no glyph advances. Keep invisible
@@ -2063,14 +2170,22 @@ fn get_typographic_names_from_collection(
 }
 
 fn font_face_to_font(font_face: &IDWriteFontFace3, locale: &HSTRING) -> Option<Font> {
+    let weight = font_weight_from_dwrite(unsafe { font_face.GetWeight() });
+    font_face_to_font_at_weight(font_face, weight, locale)
+}
+
+fn font_face_to_font_at_weight(
+    font_face: &IDWriteFontFace3,
+    weight: FontWeight,
+    locale: &HSTRING,
+) -> Option<Font> {
     let localized_family_name = unsafe { font_face.GetFamilyNames().log_err() }?;
     let family_name = get_name(localized_family_name, locale).log_err()?;
-    let weight = unsafe { font_face.GetWeight() };
     let style = unsafe { font_face.GetStyle() };
     Some(Font {
         family: family_name.into(),
         features: FontFeatures::default(),
-        weight: font_weight_from_dwrite(weight),
+        weight,
         style: font_style_from_dwrite(style),
         fallbacks: None,
     })
@@ -2357,6 +2472,62 @@ fn font_face_info(font_face: &IDWriteFontFace3) -> FontFaceInfo {
     FontFaceInfo::from_tables(|tag| font_table(font_face, tag), COLOR_GLYPH_SUPPORT)
 }
 
+/// Creates a face at the requested weight when the font has a `wght` variation
+/// axis, and returns the axis values that describe the face.
+fn variable_font_face(
+    face: &IDWriteFontFace3,
+    weight: FontWeight,
+) -> Option<(IDWriteFontFace3, SmallVec<[DWRITE_FONT_AXIS_VALUE; 4]>)> {
+    let face5: IDWriteFontFace5 = face.cast().ok()?;
+    if !unsafe { face5.HasVariations() }.as_bool() {
+        return None;
+    }
+    let resource = unsafe { face5.GetFontResource().log_err()? };
+    let axis_count = unsafe { resource.GetFontAxisCount() };
+    if axis_count == 0 {
+        return None;
+    }
+    let mut axis_values = vec![DWRITE_FONT_AXIS_VALUE::default(); axis_count as usize];
+    let mut axis_ranges = vec![DWRITE_FONT_AXIS_RANGE::default(); axis_count as usize];
+    // SAFETY: Both slices have the axis count reported by the resource.
+    unsafe {
+        resource
+            .GetDefaultFontAxisValues(&mut axis_values)
+            .log_err()?;
+        resource.GetFontAxisRanges(&mut axis_ranges).log_err()?;
+    }
+    let mut has_weight_axis = false;
+    for (value, range) in axis_values.iter_mut().zip(&axis_ranges) {
+        if range.axisTag == DWRITE_FONT_AXIS_TAG_WEIGHT {
+            let min = range.minValue.min(range.maxValue);
+            let max = range.minValue.max(range.maxValue);
+            value.value = weight.0.clamp(min, max);
+            has_weight_axis = true;
+        }
+    }
+    if !has_weight_axis {
+        return None;
+    }
+    // SAFETY: `axis_values` has one value per axis in the resource.
+    let face = unsafe {
+        resource
+            .CreateFontFace(DWRITE_FONT_SIMULATIONS_NONE, &axis_values)
+            .log_err()?
+    };
+    let face = face.cast::<IDWriteFontFace3>().log_err()?;
+    Some((face, SmallVec::from_vec(axis_values)))
+}
+
+fn faces_equal(a: &IDWriteFontFace3, b: &IDWriteFontFace3) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.cast::<IDWriteFontFace5>(), b.cast::<IDWriteFontFace5>()) {
+        (Ok(a), Ok(b)) => unsafe { a.Equals(&b).as_bool() },
+        _ => false,
+    }
+}
+
 /// A copy of the font table with the given tag, if the face has it.
 fn font_table(font_face: &IDWriteFontFace3, tag: [u8; 4]) -> Option<Vec<u8>> {
     let mut data = std::ptr::null_mut();
@@ -2413,7 +2584,8 @@ mod tests {
         px,
     };
     use windows::Win32::Graphics::DirectWrite::{
-        DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS, DWRITE_UNICODE_RANGE,
+        DWRITE_FONT_AXIS_TAG_WEIGHT, DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS,
+        DWRITE_UNICODE_RANGE,
     };
 
     #[test]
@@ -2502,6 +2674,44 @@ mod tests {
             system.fallback_font(base, character, &[fallback]),
             Some(fallback)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn fallback_font_uses_the_requested_variable_weight() -> Result<()> {
+        let system = DirectWriteTextSystem::new()?;
+        system.add_fonts(vec![
+            Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf")),
+            Cow::Borrowed(include_bytes!(
+                "../../gpui/test_fonts/GpuiTestWeightAxis.ttf"
+            )),
+        ])?;
+        let fallback = |weight| -> Result<gpui::FontId> {
+            let base = system.font_id(&Font {
+                family: "GpuiTestColor".into(),
+                weight,
+                fallbacks: Some(FontFallbacks::from_fonts(vec!["GpuiTestWeightAxis".into()])),
+                ..Default::default()
+            })?;
+            let first = system
+                .fallback_font(base, 'l', &[])
+                .context("missing variable fallback")?;
+            assert_eq!(system.fallback_font(base, 'l', &[]), Some(first));
+            Ok(first)
+        };
+        let thin = fallback(FontWeight::THIN)?;
+        let black = fallback(FontWeight::BLACK)?;
+        assert_ne!(thin, black);
+        let state = system.state.read();
+        let axis_weight = |font_id: gpui::FontId| {
+            state.fonts[font_id.0]
+                .axis_values
+                .iter()
+                .find(|value| value.axisTag == DWRITE_FONT_AXIS_TAG_WEIGHT)
+                .map(|value| value.value)
+        };
+        assert_eq!(axis_weight(thin), Some(100.0));
+        assert_eq!(axis_weight(black), Some(900.0));
         Ok(())
     }
 
