@@ -2380,8 +2380,6 @@ fn apply_background_appearance(
     current: &Cell<WindowBackgroundAppearance>,
     next: WindowBackgroundAppearance,
 ) -> Result<()> {
-    use WindowBackgroundAppearance::{Blurred, MicaAltBackdrop, MicaBackdrop, Opaque, Transparent};
-
     if build_number >= 22621
         && let Some(backdrop) = system_backdrop(current.get(), next)
     {
@@ -2397,13 +2395,23 @@ fn apply_background_appearance(
     }
 
     current.set(next);
-    match next {
-        Opaque => set_window_composition_attribute(hwnd, build_number, None, 0),
-        Transparent => set_window_composition_attribute(hwnd, build_number, None, 2),
-        Blurred => set_window_composition_attribute(hwnd, build_number, Some((0, 0, 0, 0)), 4),
-        MicaBackdrop | MicaAltBackdrop => {}
+    if let Some((color, state)) = legacy_accent_policy(next) {
+        set_window_composition_attribute(hwnd, build_number, color, state);
     }
     Ok(())
+}
+
+fn legacy_accent_policy(appearance: WindowBackgroundAppearance) -> Option<(Option<Color>, u32)> {
+    use WindowBackgroundAppearance::{Blurred, MicaAltBackdrop, MicaBackdrop, Opaque, Transparent};
+
+    match appearance {
+        Opaque => Some((None, 0)),
+        // The DirectComposition swapchain already uses premultiplied alpha. The legacy
+        // gradient accent only adds a system-accent-tinted glass layer behind the window.
+        Transparent => None,
+        Blurred => Some((Some((0, 0, 0, 0)), 4)),
+        MicaBackdrop | MicaAltBackdrop => None,
+    }
 }
 
 fn visible_frame_thickness(hwnd: HWND) -> Result<i32> {
@@ -4430,6 +4438,18 @@ mod tests {
                 Ok(())
             },
         )?
+    }
+
+    #[test]
+    fn transparent_windows_do_not_set_the_legacy_accent() {
+        use gpui::WindowBackgroundAppearance::{Blurred, Opaque, Transparent};
+
+        assert_eq!(super::legacy_accent_policy(Transparent), None);
+        assert_eq!(super::legacy_accent_policy(Opaque), Some((None, 0)));
+        assert_eq!(
+            super::legacy_accent_policy(Blurred),
+            Some((Some((0, 0, 0, 0)), 4))
+        );
     }
 
     #[test]

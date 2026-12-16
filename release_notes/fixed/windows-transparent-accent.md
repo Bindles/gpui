@@ -1,0 +1,1 @@
+gpui_platform_windows: Skip the legacy transparent-gradient accent policy for `WindowBackgroundAppearance::Transparent` windows, so the DirectComposition per-pixel alpha is not tinted by the system accent color.
