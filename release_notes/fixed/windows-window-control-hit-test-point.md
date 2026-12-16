@@ -1,0 +1,1 @@
+gpui_platform_windows: Window control hit tests now use the point Windows asks about instead of the last mouse position, so caption buttons respond correctly before the pointer has moved onto them (including touch and pen input). The platform hit-test callback now receives that point.

@@ -1064,7 +1064,18 @@ impl WindowsWindowInner {
 
         let callback = &self.state.callbacks.hit_test_window_control;
         let area = callback.take().and_then(|mut hit_test| {
-            let area = hit_test();
+            let mut client = screen;
+            // SAFETY: The HWND is live and client is writable.
+            let area = if unsafe { ScreenToClient(handle, &mut client) }.as_bool() {
+                let scale_factor = self.state.scale_factor.get();
+                hit_test(logical_point(
+                    client.x as f32,
+                    client.y as f32,
+                    scale_factor,
+                ))
+            } else {
+                None
+            };
             callback.set(Some(hit_test));
             area
         });

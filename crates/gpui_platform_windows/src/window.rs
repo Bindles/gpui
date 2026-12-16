@@ -689,7 +689,8 @@ struct Callbacks {
     display_changed: Cell<Option<Box<dyn FnMut()>>>,
     should_close: Cell<Option<Box<dyn FnMut() -> bool>>>,
     close: Cell<Option<Box<dyn FnOnce()>>>,
-    hit_test_window_control: Cell<Option<Box<dyn FnMut() -> Option<WindowControlArea>>>>,
+    hit_test_window_control:
+        Cell<Option<Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>>>,
     appearance_changed: Cell<Option<Box<dyn FnMut()>>>,
 }
 
@@ -1268,7 +1269,10 @@ impl PlatformWindow for WindowsWindow {
         self.state.callbacks.close.set(Some(callback));
     }
 
-    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
+    fn on_hit_test_window_control(
+        &self,
+        callback: Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>,
+    ) {
         self.inner
             .state
             .callbacks
@@ -2493,6 +2497,42 @@ mod tests {
     }
 
     #[test]
+    fn window_control_hit_test_uses_the_requested_point() -> anyhow::Result<()> {
+        use gpui::WindowControlArea;
+        use windows::Win32::{
+            Foundation::{LPARAM, POINT},
+            Graphics::Gdi::ClientToScreen,
+            UI::WindowsAndMessaging::{HTCLOSE, SendMessageW, WM_NCHITTEST},
+        };
+
+        let (first, second) = with_custom_title_bar(|_, hwnd, _, platform| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let expected = crate::util::logical_point(60.0, 40.0, inner.state.scale_factor.get());
+            inner
+                .state
+                .callbacks
+                .hit_test_window_control
+                .set(Some(Box::new(move |position| {
+                    (position == expected).then_some(WindowControlArea::Close)
+                })));
+            let pack = |p: POINT| LPARAM((p.x as u16 as u32 | (p.y as u32) << 16) as isize);
+            // SAFETY: The HWND is live on this thread and the points are writable.
+            unsafe {
+                let mut first = POINT { x: 60, y: 40 };
+                let mut second = POINT { x: 60, y: 80 };
+                ClientToScreen(hwnd, &mut first).unwrap();
+                ClientToScreen(hwnd, &mut second).unwrap();
+                let first = SendMessageW(hwnd, WM_NCHITTEST, None, Some(pack(first))).0;
+                let second = SendMessageW(hwnd, WM_NCHITTEST, None, Some(pack(second))).0;
+                (first, second)
+            }
+        })?;
+        assert_eq!(first, HTCLOSE as isize);
+        assert_ne!(second, HTCLOSE as isize);
+        Ok(())
+    }
+
+    #[test]
     fn captured_caption_release_respects_resize_border() -> anyhow::Result<()> {
         use gpui::{DispatchEventResult, PlatformInput, WindowControlArea};
         use std::rc::Rc;
@@ -2527,7 +2567,7 @@ mod tests {
                     .state
                     .callbacks
                     .hit_test_window_control
-                    .set(Some(Box::new(|| Some(WindowControlArea::Close))));
+                    .set(Some(Box::new(|_| Some(WindowControlArea::Close))));
                 let border = SendMessageW(hwnd, WM_NCHITTEST, None, Some(pack(edge))).0;
                 ScreenToClient(hwnd, &mut edge).ok().unwrap();
                 (down, edge, border)
@@ -2548,7 +2588,7 @@ mod tests {
                     .hit_test_window_control
                     .set(Some(Box::new({
                         let hit = hit.clone();
-                        move || hit.get()
+                        move |_| hit.get()
                     })));
                 inner.state.callbacks.input.set(Some(Box::new(move |event| {
                     if matches!(event, PlatformInput::MouseUp(_)) {
