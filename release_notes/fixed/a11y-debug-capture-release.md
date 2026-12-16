@@ -1,0 +1,1 @@
+gpui: Do not retain and clone accessibility tree updates in release builds unless debug capture is enabled with `Window::set_debug_a11y_tree_capture`, and defer formatting the capture timestamp until `Window::debug_a11y_tree_json` is called.

@@ -4513,6 +4513,7 @@ impl Window {
             // Harvest frame metadata for the debug dump while the live window
             // and frame are still in scope.
             let frame_info = crate::window::a11y::debug::FrameDebugInfo {
+                rendered_at: cx.background_executor().utc_now(),
                 viewport_size: self.viewport_size,
                 scale_factor: self.scale_factor,
                 tab_stop_count: self.next_frame.tab_stops.tab_stop_count(),
@@ -7941,7 +7942,23 @@ impl Window {
         self.a11y.is_active()
     }
 
+    /// Enables or disables retaining the last accessibility tree for
+    /// [`Self::debug_a11y_tree_json`].
+    ///
+    /// Capture is enabled by default in debug builds and disabled by default
+    /// in release builds. Enabling it in release builds requests a redraw so
+    /// the next accessibility frame can be captured.
+    pub fn set_debug_a11y_tree_capture(&mut self, enabled: bool) {
+        if self.a11y.set_debug_capture(enabled) {
+            self.refresh();
+        }
+    }
+
     /// Debug representation of the last frame's accessibility information.
+    ///
+    /// Returns `None` until a frame has been captured with accessibility active
+    /// and debug capture enabled. Capture is enabled by default in debug builds;
+    /// use [`Self::set_debug_a11y_tree_capture`] to enable it in release builds.
     pub fn debug_a11y_tree_json(&self) -> Option<String> {
         self.a11y.debug_tree_json()
     }

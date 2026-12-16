@@ -2,23 +2,36 @@
 //!
 //! [`A11yDebug`] retains the last [`TreeUpdate`] sent to the platform adapter so
 //! it can be serialized on demand (see
-//! [`crate::Window::debug_a11y_tree_json`]). In `cfg(debug_assertions)` builds,
-//! we capture extra info.
+//! [`crate::Window::debug_a11y_tree_json`]). Capture is enabled by default in
+//! debug builds and disabled in release builds unless explicitly enabled. In
+//! `cfg(debug_assertions)` builds, we capture extra info.
 
 use accesskit::{Action, NodeId, TreeUpdate};
+use gpui_scheduler::SystemTime;
 use gpui_util::collections::FxHashMap;
 
 use crate::{Pixels, SharedString, Size};
 
-#[derive(Default)]
 pub(in crate::window) struct FrameDebugInfo {
+    pub(in crate::window) rendered_at: SystemTime,
     pub(in crate::window) viewport_size: Size<Pixels>,
     pub(in crate::window) scale_factor: f32,
     pub(in crate::window) tab_stop_count: usize,
 }
 
+impl Default for FrameDebugInfo {
+    fn default() -> Self {
+        Self {
+            rendered_at: SystemTime::UNIX_EPOCH,
+            viewport_size: Size::default(),
+            scale_factor: 1.0,
+            tab_stop_count: 0,
+        }
+    }
+}
+
 struct CapturedFrame {
-    rendered_at: String,
+    rendered_at: SystemTime,
     frame_number: u64,
     window_title: Option<SharedString>,
     node_count: usize,
@@ -53,8 +66,8 @@ pub(crate) struct NodeCreator {
     pub(crate) source_location: Option<&'static core::panic::Location<'static>>,
 }
 
-#[derive(Default)]
 pub(crate) struct A11yDebug {
+    enabled: bool,
     pub(super) last_tree_update: Option<TreeUpdate>,
     last_gpui_focus: Option<NodeId>,
     last_active_descendant: Option<NodeId>,
@@ -67,7 +80,42 @@ pub(crate) struct A11yDebug {
     last_node_info: FxHashMap<NodeId, NodeDebugInfo>,
 }
 
+impl Default for A11yDebug {
+    fn default() -> Self {
+        Self {
+            enabled: cfg!(debug_assertions),
+            last_tree_update: None,
+            last_gpui_focus: None,
+            last_active_descendant: None,
+            frame_number: 0,
+            last_frame: None,
+            #[cfg(debug_assertions)]
+            last_node_info: FxHashMap::default(),
+        }
+    }
+}
+
 impl A11yDebug {
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub(crate) fn set_enabled(&mut self, enabled: bool) -> bool {
+        if self.enabled == enabled {
+            return false;
+        }
+        self.enabled = enabled;
+        if !enabled {
+            self.last_tree_update = None;
+            self.last_gpui_focus = None;
+            self.last_active_descendant = None;
+            self.last_frame = None;
+            #[cfg(debug_assertions)]
+            self.last_node_info.clear();
+        }
+        true
+    }
+
     pub(super) fn capture(
         &mut self,
         update: &TreeUpdate,
@@ -76,14 +124,15 @@ impl A11yDebug {
         window_title: Option<&SharedString>,
         frame: FrameDebugInfo,
     ) {
+        if !self.enabled {
+            return;
+        }
         self.last_tree_update = Some(update.clone());
         self.last_gpui_focus = gpui_focus;
         self.last_active_descendant = active_descendant;
         self.frame_number += 1;
         self.last_frame = Some(CapturedFrame {
-            rendered_at: jiff::ZonedDateTime::now()
-                .strftime("%Y-%m-%dT%H:%M:%S%.3f%:z")
-                .to_string(),
+            rendered_at: frame.rendered_at,
             frame_number: self.frame_number,
             window_title: window_title.cloned(),
             node_count: update.nodes.len(),
@@ -95,7 +144,9 @@ impl A11yDebug {
 
     #[cfg(debug_assertions)]
     pub(crate) fn capture_node_info(&mut self, node_info: &FxHashMap<NodeId, NodeDebugInfo>) {
-        self.last_node_info = node_info.clone();
+        if self.enabled {
+            self.last_node_info = node_info.clone();
+        }
     }
 
     /// Serialize the last tree update to a readable JSON string. Node ids are
@@ -134,8 +185,24 @@ impl A11yDebug {
         }
 
         let frame = self.last_frame.as_ref().map(|frame| {
+            let rendered_at = frame
+                .rendered_at
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .ok()
+                .and_then(|elapsed| {
+                    jiff::Timestamp::new(
+                        elapsed.as_secs().try_into().ok()?,
+                        elapsed.subsec_nanos().try_into().ok()?,
+                    )
+                    .ok()
+                })
+                .map(|timestamp| {
+                    jiff::ZonedDateTime::new(timestamp, jiff::tz::TimeZone::system())
+                        .strftime("%Y-%m-%dT%H:%M:%S%.3f%:z")
+                        .to_string()
+                });
             serde_json::json!({
-                "rendered_at": frame.rendered_at,
+                "rendered_at": rendered_at,
                 "frame_number": frame.frame_number,
                 "window_title": frame.window_title.as_ref().map(|title| title.to_string()),
                 "node_count": frame.node_count,

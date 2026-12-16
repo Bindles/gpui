@@ -406,16 +406,22 @@ impl A11y {
     /// Finalize the tree and produce a [`TreeUpdate`] for the platform adapter.
     pub(super) fn end_frame(&mut self, frame: debug::FrameDebugInfo) -> TreeUpdate {
         let update = self.nodes.finalize();
-        self.debug.capture(
-            &update,
-            self.nodes.focus,
-            self.nodes.active_descendant,
-            self.window_title.as_ref(),
-            frame,
-        );
-        #[cfg(debug_assertions)]
-        self.debug.capture_node_info(&self.nodes.node_info);
+        if self.debug.is_enabled() {
+            self.debug.capture(
+                &update,
+                self.nodes.focus,
+                self.nodes.active_descendant,
+                self.window_title.as_ref(),
+                frame,
+            );
+            #[cfg(debug_assertions)]
+            self.debug.capture_node_info(&self.nodes.node_info);
+        }
         update
+    }
+
+    pub(crate) fn set_debug_capture(&mut self, enabled: bool) -> bool {
+        self.debug.set_enabled(enabled)
     }
 
     pub(crate) fn debug_tree_json(&self) -> Option<String> {
@@ -1154,6 +1160,41 @@ mod tests {
         assert_eq!(update.focus, ROOT_NODE_ID);
         assert_eq!(update.nodes.len(), 1);
         assert!(update.nodes[0].1.children().is_empty());
+    }
+
+    #[test]
+    fn debug_capture_can_be_toggled_and_formats_only_on_dump() {
+        let mut a11y = new_a11y();
+        assert_eq!(a11y.debug.is_enabled(), cfg!(debug_assertions));
+        a11y.set_debug_capture(false);
+        let update = a11y.end_frame(Default::default());
+        assert!(a11y.debug_tree_json().is_none());
+        assert!(update.nodes.len() > 0);
+
+        assert!(a11y.set_debug_capture(true));
+        assert!(!a11y.set_debug_capture(true));
+        a11y.begin_frame();
+        let frame = crate::window::a11y::debug::FrameDebugInfo {
+            rendered_at: gpui_scheduler::SystemTime::UNIX_EPOCH
+                + std::time::Duration::from_secs(1_751_414_398),
+            ..Default::default()
+        };
+        a11y.end_frame(frame);
+        let json = a11y
+            .debug_tree_json()
+            .expect("enabled capture produces a dump");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let rendered_at = value["frame"]["rendered_at"]
+            .as_str()
+            .expect("captured frame has a rendered_at timestamp");
+        let parsed: jiff::Timestamp = rendered_at.parse().unwrap();
+        assert_eq!(parsed, jiff::Timestamp::new(1_751_414_398, 0).unwrap());
+
+        assert!(a11y.set_debug_capture(false));
+        assert!(a11y.debug_tree_json().is_none());
+        a11y.begin_frame();
+        a11y.end_frame(Default::default());
+        assert!(a11y.debug_tree_json().is_none());
     }
 
     #[test]
