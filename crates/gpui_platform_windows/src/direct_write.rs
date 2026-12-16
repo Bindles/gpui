@@ -1488,7 +1488,12 @@ fn color_brightness([red, green, blue]: [f32; 3]) -> f32 {
 }
 
 fn light_on_dark_contrast(enhanced_contrast: f32, brightness: f32) -> f32 {
-    enhanced_contrast * (4.0 * (0.75 - brightness)).clamp(0.0, 1.0)
+    let multiplier = if brightness < 0.75 {
+        (4.0 * (0.75 - brightness)).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    enhanced_contrast * multiplier
 }
 
 fn enhance_contrast(alpha: f32, contrast: f32) -> f32 {
@@ -2415,6 +2420,15 @@ mod tests {
     use windows::Win32::Graphics::DirectWrite::{
         DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS, DWRITE_UNICODE_RANGE,
     };
+
+    #[test]
+    fn light_on_dark_contrast_applies_to_light_text() {
+        use crate::direct_write::light_on_dark_contrast;
+
+        assert_eq!(light_on_dark_contrast(4.0, 0.9), 4.0);
+        assert_eq!(light_on_dark_contrast(0.0, 0.9), 0.0);
+        assert!((light_on_dark_contrast(4.0, 0.7) - 0.8).abs() < 1e-6);
+    }
 
     #[test]
     fn font_data_owns_custom_font_stream_bytes() -> Result<()> {

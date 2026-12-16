@@ -38,7 +38,7 @@ fn color_brightness(color: vec3<f32>) -> f32 {
 
 fn light_on_dark_contrast(enhancedContrast: f32, color: vec3<f32>) -> f32 {
     let brightness = color_brightness(color);
-    let multiplier = saturate(4.0 * (0.75 - brightness));
+    let multiplier = select(1.0, saturate(4.0 * (0.75 - brightness)), brightness < 0.75);
     return enhancedContrast * multiplier;
 }
 

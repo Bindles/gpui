@@ -1311,7 +1311,7 @@ float color_brightness(float3 color) {
 
 float light_on_dark_contrast(float enhancedContrast, float3 color) {
     float brightness = color_brightness(color);
-    float multiplier = saturate(4.0f * (0.75f - brightness));
+    float multiplier = brightness < 0.75f ? saturate(4.0f * (0.75f - brightness)) : 1.0f;
     return enhancedContrast * multiplier;
 }
 
