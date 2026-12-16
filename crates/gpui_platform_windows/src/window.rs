@@ -511,6 +511,16 @@ impl WindowsWindowInner {
         self.resources.registry.remove(self.hwnd);
     }
 
+    fn release_parent_window(&self) {
+        if let Some(parent_hwnd) = self.parent_hwnd {
+            // SAFETY: The owner belongs to this UI thread and stays live until this window is gone.
+            unsafe {
+                let _ = EnableWindow(parent_hwnd, true);
+                let _ = SetForegroundWindow(parent_hwnd);
+            }
+        }
+    }
+
     /// Whether the window is being presented: shown and not minimized. Windows
     /// has no notification for a window fully covered by other windows, so
     /// that case reports `Visible`.
@@ -935,6 +945,9 @@ impl Drop for WindowsWindow {
         self.inner.state.callbacks.visibility_change.take();
         self.inner.state.callbacks.request_frame.take();
         self.inner.dialog_owner.close();
+        // Re-enable the owner before hiding the dialog so Windows hands activation straight
+        // back to it instead of briefly activating an unrelated window.
+        self.inner.release_parent_window();
         unsafe { ShowWindowAsync(self.inner.hwnd, SW_HIDE).ok().log_err() };
         let this = self.inner.clone();
         let destruction = self.inner.resources.executor.spawn(async move {
@@ -2431,6 +2444,56 @@ mod tests {
                 Ok(())
             },
         )?
+    }
+
+    #[test]
+    fn closing_a_dialog_reenables_its_owner_before_hiding() -> anyhow::Result<()> {
+        use gpui::{AppContext, Empty, WindowKind, WindowOptions};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            GetActiveWindow, IsWindowEnabled, SetActiveWindow,
+        };
+
+        let platform = std::rc::Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let (parent_matches, owner_was_disabled, owner_is_enabled) = inspect_window_on(
+            platform.clone(),
+            gpui::WindowBounds::Windowed,
+            None,
+            async move |cx, owner_hwnd, _| -> anyhow::Result<(bool, bool, bool)> {
+                // SAFETY: The owner HWND belongs to this thread and is live.
+                let _ = unsafe { SetActiveWindow(owner_hwnd) };
+                anyhow::ensure!(
+                    unsafe { GetActiveWindow() } == owner_hwnd,
+                    "owner window did not become active"
+                );
+                let dialog = cx
+                    .open_window(
+                        WindowOptions {
+                            kind: WindowKind::Dialog,
+                            show: false,
+                            ..Default::default()
+                        },
+                        |_, cx| cx.new(|_| Empty),
+                    )
+                    .await?;
+                let dialog_hwnd = dialog.update(cx, |_, window, _| window_hwnd(window))?;
+                let dialog_inner = platform.window_for_test(dialog_hwnd).unwrap();
+                let parent_matches = dialog_inner.parent_hwnd == Some(owner_hwnd);
+                // SAFETY: The owner HWND is live while the dialog exists.
+                let owner_was_disabled = unsafe { !IsWindowEnabled(owner_hwnd).as_bool() };
+                dialog.update(cx, |_, window, _| window.remove_window())?;
+                // SAFETY: Same as above. The platform window has dropped, but its native
+                // destruction task has not run yet.
+                let owner_is_enabled = unsafe { IsWindowEnabled(owner_hwnd).as_bool() };
+                Ok((parent_matches, owner_was_disabled, owner_is_enabled))
+            },
+        )??;
+        anyhow::ensure!(parent_matches, "dialog did not record its owner");
+        anyhow::ensure!(owner_was_disabled, "dialog did not disable its owner");
+        anyhow::ensure!(
+            owner_is_enabled,
+            "dialog did not re-enable its owner when closing"
+        );
+        Ok(())
     }
 
     #[test]
