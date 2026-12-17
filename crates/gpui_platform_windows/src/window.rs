@@ -693,7 +693,8 @@ impl WindowsWindowInner {
                         this.state.restore.set(Some(Restore::Maximized(frame)));
                         this.state.place_maximized(display.handle).log_err();
                     } else {
-                        this.state.place_frame(frame.bounds, SWP_FRAMECHANGED);
+                        let restored_bounds = fullscreen_restore_bounds(frame.bounds, display);
+                        this.state.place_frame(restored_bounds, SWP_FRAMECHANGED);
                     }
                 } else {
                     let frame = this.state.restore_frame();
@@ -2325,6 +2326,24 @@ fn rect_bounds(rect: RECT) -> Bounds<DevicePixels> {
         point(DevicePixels(rect.left), DevicePixels(rect.top)),
         point(DevicePixels(rect.right), DevicePixels(rect.bottom)),
     )
+}
+
+/// Returns the bounds to restore a fullscreen window to. Keeps the saved frame
+/// when it still touches a connected display; otherwise fits the window onto
+/// the display it currently occupies instead of restoring it offscreen.
+fn fullscreen_restore_bounds(
+    frame: Bounds<DevicePixels>,
+    current_display: WindowsDisplay,
+) -> Bounds<DevicePixels> {
+    let rect = screen_rect(frame);
+    // SAFETY: `rect` is a valid RECT for the duration of the call and holds no pointers.
+    let monitor = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONULL) };
+    if !monitor.is_invalid() {
+        return frame;
+    }
+    current_display
+        .default_bounds()
+        .to_device_pixels(current_display.scale_factor())
 }
 
 /// The display ID locates the maximized or fullscreen HWND, not necessarily
@@ -4110,6 +4129,48 @@ mod tests {
         assert_eq!(fullscreen, (monitor.size, monitor, monitor));
         assert_eq!(restored, before);
         assert_eq!(notifications, [monitor, requested]);
+        Ok(())
+    }
+
+    #[test]
+    fn leaving_fullscreen_fits_an_offscreen_restore_frame_onto_the_current_display()
+    -> anyhow::Result<()> {
+        use gpui::{PlatformDisplay as _, WindowBounds};
+        use std::rc::Rc;
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let (restored, expected) = inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                let Some(super::Restore::Fullscreen { style, frame }) = inner.state.restore.get()
+                else {
+                    panic!("window did not enter fullscreen");
+                };
+                // Simulate disconnecting the monitor that held the windowed frame.
+                let offscreen = Bounds::new(
+                    point(DevicePixels(1_000_000), DevicePixels(1_000_000)),
+                    size(DevicePixels(400), DevicePixels(300)),
+                );
+                inner.state.restore.set(Some(super::Restore::Fullscreen {
+                    style,
+                    frame: super::RestoreFrame {
+                        bounds: offscreen,
+                        ..frame
+                    },
+                }));
+                let display = inner.state.display.get();
+                let expected = display
+                    .default_bounds()
+                    .to_device_pixels(display.scale_factor());
+                update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                (visible_frame(hwnd), expected)
+            },
+        )?;
+        assert_eq!(restored, expected);
         Ok(())
     }
 
