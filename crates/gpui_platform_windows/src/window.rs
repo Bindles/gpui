@@ -3982,6 +3982,109 @@ mod tests {
     }
 
     #[test]
+    fn resizing_across_a_monitor_boundary_updates_the_display() -> anyhow::Result<()> {
+        use super::WindowsDisplay;
+        use gpui::{PlatformDisplay, WindowBounds};
+
+        let displays: Vec<_> = WindowsDisplay::displays()
+            .into_iter()
+            .filter_map(|display| WindowsDisplay::new(display.id()))
+            .collect();
+        if displays.len() < 2 {
+            eprintln!("Skipping resize across displays: requires two monitors");
+            return Ok(());
+        }
+
+        // Find two adjacent displays at the same scale with enough space for a
+        // 100px window that grows to 500px without moving its top-left corner.
+        // Equal scales make sure no WM_DPICHANGED masks a stale display.
+        let mut case = None;
+        for &start in &displays {
+            for &target in &displays {
+                if start.id() == target.id() || start.scale_factor() != target.scale_factor() {
+                    continue;
+                }
+                let start_bounds = start.physical_bounds();
+                let target_bounds = target.physical_bounds();
+                let overlap = |start_min: i32, start_max: i32, target_min: i32, target_max: i32| {
+                    (start_min.max(target_min), start_max.min(target_max))
+                };
+                if start_bounds.right() == target_bounds.left() {
+                    let (top, bottom) = overlap(
+                        start_bounds.top().0,
+                        start_bounds.bottom().0,
+                        target_bounds.top().0,
+                        target_bounds.bottom().0,
+                    );
+                    if bottom - top >= 100
+                        && start_bounds.left().0 <= target_bounds.left().0 - 200
+                        && target_bounds.right().0 >= target_bounds.left().0 + 500
+                    {
+                        let y = top + (bottom - top - 100) / 2;
+                        case = Some((
+                            start,
+                            target,
+                            Bounds::new(
+                                point(DevicePixels(target_bounds.left().0 - 200), DevicePixels(y)),
+                                size(DevicePixels(100), DevicePixels(100)),
+                            ),
+                            size(DevicePixels(500), DevicePixels(100)),
+                        ));
+                        break;
+                    }
+                } else if start_bounds.bottom() == target_bounds.top() {
+                    let (left, right) = overlap(
+                        start_bounds.left().0,
+                        start_bounds.right().0,
+                        target_bounds.left().0,
+                        target_bounds.right().0,
+                    );
+                    if right - left >= 100
+                        && start_bounds.top().0 <= target_bounds.top().0 - 200
+                        && target_bounds.bottom().0 >= target_bounds.top().0 + 500
+                    {
+                        let x = left + (right - left - 100) / 2;
+                        case = Some((
+                            start,
+                            target,
+                            Bounds::new(
+                                point(DevicePixels(x), DevicePixels(target_bounds.top().0 - 200)),
+                                size(DevicePixels(100), DevicePixels(100)),
+                            ),
+                            size(DevicePixels(100), DevicePixels(500)),
+                        ));
+                        break;
+                    }
+                }
+            }
+            if case.is_some() {
+                break;
+            }
+        }
+        let Some((start, target, initial_frame, resized_frame)) = case else {
+            eprintln!("Skipping resize across displays: no adjacent displays at the same scale");
+            return Ok(());
+        };
+
+        let scale = start.scale_factor();
+        let initial = initial_frame.to_pixels(scale);
+        let resized = resized_frame.to_pixels(scale);
+        let (before, after) =
+            inspect_window(WindowBounds::Windowed, None, async move |cx, _, _| {
+                reopen(cx, (WindowBounds::Windowed(initial), start.id()), None).await;
+                let before = save(cx).1;
+                update_and_wait(cx, |window| window.resize(resized)).await;
+                // The display change notification runs on the foreground queue.
+                cx.foreground_executor().spawn(async {}).await;
+                let after = save(cx).1;
+                (before, after)
+            })?;
+        assert_eq!(before, start.id());
+        assert_eq!(after, target.id());
+        Ok(())
+    }
+
+    #[test]
     fn maximized_window_restores_on_its_normal_display() -> anyhow::Result<()> {
         use super::WindowsDisplay;
         use gpui::{PlatformDisplay, WindowBounds};
