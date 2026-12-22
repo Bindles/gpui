@@ -1,4 +1,6 @@
-use crate::{Bounds, Capslock, Instant, Keystroke, Modifiers, Pixels, Point, point, seal::Sealed};
+use crate::{
+    Bounds, Capslock, Instant, Keystroke, Modifiers, Pixels, Point, Size, point, seal::Sealed,
+};
 use smallvec::SmallVec;
 use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf};
 
@@ -684,6 +686,8 @@ pub enum ScrollDelta {
     Pixels(Point<Pixels>),
     /// An inexact scroll delta in lines.
     Lines(Point<f32>),
+    /// An inexact scroll delta in viewport pages.
+    Pages(Point<f32>),
 }
 
 impl Default for ScrollDelta {
@@ -735,14 +739,20 @@ impl ScrollDelta {
         match self {
             ScrollDelta::Pixels(_) => true,
             ScrollDelta::Lines(_) => false,
+            ScrollDelta::Pages(_) => false,
         }
     }
 
     /// Converts this scroll event into exact pixels.
-    pub fn pixel_delta(&self, line_height: Pixels) -> Point<Pixels> {
+    /// Page deltas use `viewport_size` for the page width and height.
+    pub fn pixel_delta(&self, line_height: Pixels, viewport_size: Size<Pixels>) -> Point<Pixels> {
         match self {
             ScrollDelta::Pixels(delta) => *delta,
             ScrollDelta::Lines(delta) => point(line_height * delta.x, line_height * delta.y),
+            ScrollDelta::Pages(delta) => point(
+                viewport_size.width * delta.x,
+                viewport_size.height * delta.y,
+            ),
         }
     }
 

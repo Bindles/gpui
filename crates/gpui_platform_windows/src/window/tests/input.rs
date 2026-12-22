@@ -132,9 +132,8 @@ fn client_drag_captures_until_release_and_wheels_use_screen_coordinates() -> any
 
 #[test]
 fn page_scroll_wheel_setting_scrolls_one_page() -> anyhow::Result<()> {
-    let (up, down, page) = with_custom_title_bar(|_, hwnd, _, platform| {
+    let (up, down) = with_custom_title_bar(|_, hwnd, _, platform| {
         let inner = platform.window_for_test(hwnd).unwrap();
-        let page = inner.state.content_size().height;
         let delta = Rc::new(Cell::new(None));
         inner.state.callbacks.input.set(Some(Box::new({
             let delta = delta.clone();
@@ -165,17 +164,43 @@ fn page_scroll_wheel_setting_scrolls_one_page() -> anyhow::Result<()> {
             SendMessageW(hwnd, WM_MOUSEWHEEL, Some(notch(-120)), Some(LPARAM(0)));
         }
         let down = delta.take();
-        (up, down, page)
+        (up, down)
     })?;
     assert!(
-        matches!(up, Some(ScrollDelta::Pixels(delta)) if delta == point(px(0.0), page)),
+        matches!(up, Some(ScrollDelta::Pages(delta)) if delta == point(0.0, 1.0)),
         "expected one page up, got {up:?}"
     );
     assert!(
-        matches!(down, Some(ScrollDelta::Pixels(delta)) if delta == point(px(0.0), -page)),
+        matches!(down, Some(ScrollDelta::Pages(delta)) if delta == point(0.0, -1.0)),
         "expected one page down, got {down:?}"
     );
     Ok(())
+}
+
+#[test]
+fn wheel_scroll_delta_keeps_lines_and_uses_pages_for_pagescroll() {
+    use crate::window::events::wheel_scroll_delta;
+
+    assert!(matches!(
+        wheel_scroll_delta(true, 1.0, u32::MAX),
+        ScrollDelta::Pages(delta) if delta == point(1.0, 0.0)
+    ));
+    assert!(matches!(
+        wheel_scroll_delta(true, -1.0, u32::MAX),
+        ScrollDelta::Pages(delta) if delta == point(-1.0, 0.0)
+    ));
+    assert!(matches!(
+        wheel_scroll_delta(false, 2.0, u32::MAX),
+        ScrollDelta::Pages(delta) if delta == point(0.0, 2.0)
+    ));
+    assert!(matches!(
+        wheel_scroll_delta(true, 2.0, 3),
+        ScrollDelta::Lines(delta) if delta == point(6.0, 0.0)
+    ));
+    assert!(matches!(
+        wheel_scroll_delta(false, 2.0, 3),
+        ScrollDelta::Lines(delta) if delta == point(0.0, 6.0)
+    ));
 }
 
 #[test]

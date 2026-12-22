@@ -37,6 +37,35 @@ const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 /// `SPI_GETWHEELSCROLLLINES` returns this value for "One screen at a time".
 const WHEEL_PAGESCROLL: u32 = u32::MAX;
 
+pub(super) fn wheel_scroll_delta(
+    shift: bool,
+    wheel_notches: f32,
+    wheel_scroll_amount: u32,
+) -> ScrollDelta {
+    if wheel_scroll_amount == WHEEL_PAGESCROLL {
+        // "One screen at a time" means page up or down, not billions of lines.
+        // The application resolves pages against its scroll viewport.
+        ScrollDelta::Pages(if shift {
+            point(wheel_notches, 0.0)
+        } else {
+            point(0.0, wheel_notches)
+        })
+    } else {
+        let wheel_distance = wheel_notches * wheel_scroll_amount as f32;
+        ScrollDelta::Lines(if shift {
+            Point {
+                x: wheel_distance,
+                y: 0.0,
+            }
+        } else {
+            Point {
+                y: wheel_distance,
+                x: 0.0,
+            }
+        })
+    }
+}
+
 fn should_suppress_syschar(wparam: WPARAM, is_iconic: bool) -> bool {
     let ch = wparam.0;
     if ch == VK_SPACE.0 as usize {
@@ -661,28 +690,7 @@ impl WindowsWindowInner {
                 .get(),
         };
         let wheel_notches = wparam.signed_hiword() as f32 / WHEEL_DELTA as f32;
-        let delta = if wheel_scroll_amount == WHEEL_PAGESCROLL {
-            // "One screen at a time" means page up or down, not billions of lines.
-            let size = self.state.content_size();
-            ScrollDelta::Pixels(if modifiers.shift {
-                point(size.width * wheel_notches, px(0.0))
-            } else {
-                point(px(0.0), size.height * wheel_notches)
-            })
-        } else {
-            let wheel_distance = wheel_notches * wheel_scroll_amount as f32;
-            ScrollDelta::Lines(if modifiers.shift {
-                Point {
-                    x: wheel_distance,
-                    y: 0.0,
-                }
-            } else {
-                Point {
-                    y: wheel_distance,
-                    x: 0.0,
-                }
-            })
-        };
+        let delta = wheel_scroll_delta(modifiers.shift, wheel_notches, wheel_scroll_amount);
         let mut cursor_point = POINT {
             x: lparam.signed_loword().into(),
             y: lparam.signed_hiword().into(),
@@ -717,8 +725,8 @@ impl WindowsWindowInner {
             .wheel_scroll_chars
             .get();
 
-        let wheel_distance =
-            (-wparam.signed_hiword() as f32 / WHEEL_DELTA as f32) * wheel_scroll_chars as f32;
+        let wheel_notches = -wparam.signed_hiword() as f32 / WHEEL_DELTA as f32;
+        let delta = wheel_scroll_delta(true, wheel_notches, wheel_scroll_chars);
         let mut cursor_point = POINT {
             x: lparam.signed_loword().into(),
             y: lparam.signed_hiword().into(),
@@ -726,10 +734,7 @@ impl WindowsWindowInner {
         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
         let event = PlatformInput::Scroll(ScrollEvent {
             position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
-            delta: ScrollDelta::Lines(Point {
-                x: wheel_distance,
-                y: 0.0,
-            }),
+            delta,
             modifiers: current_modifiers(),
             touch_phase: TouchPhase::Moved,
             source: ScrollSource::Pointer,
