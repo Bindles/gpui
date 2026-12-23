@@ -26,6 +26,7 @@ use crate::messages::{
     WM_GPUI_FORCE_UPDATE_WINDOW, WM_GPUI_KEYBOARD_LAYOUT_CHANGED, WM_GPUI_PRESENTABILITY_CHANGED,
     WM_GPUI_SHOW_WINDOW_MENU, WM_GPUI_START_EXTERNAL_DRAG, WM_GPUI_START_WINDOW_DRAG,
 };
+use crate::system_settings::WheelScrollAmount;
 use crate::util::{HiLoWord, logical_point};
 use crate::window::{
     CaptionButton, CaptionButtonPress, WindowsWindowInner, WindowsWindowState,
@@ -34,35 +35,24 @@ use crate::window::{
 use gpui::*;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
-/// `SPI_GETWHEELSCROLLLINES` returns this value for "One screen at a time".
-const WHEEL_PAGESCROLL: u32 = u32::MAX;
 
 pub(super) fn wheel_scroll_delta(
     shift: bool,
     wheel_notches: f32,
-    wheel_scroll_amount: u32,
+    wheel_scroll_amount: WheelScrollAmount,
 ) -> ScrollDelta {
-    if wheel_scroll_amount == WHEEL_PAGESCROLL {
-        // "One screen at a time" means page up or down, not billions of lines.
-        // The application resolves pages against its scroll viewport.
-        ScrollDelta::Pages(if shift {
-            point(wheel_notches, 0.0)
+    let along_axis = |distance| {
+        if shift {
+            point(distance, 0.0)
         } else {
-            point(0.0, wheel_notches)
-        })
-    } else {
-        let wheel_distance = wheel_notches * wheel_scroll_amount as f32;
-        ScrollDelta::Lines(if shift {
-            Point {
-                x: wheel_distance,
-                y: 0.0,
-            }
-        } else {
-            Point {
-                y: wheel_distance,
-                x: 0.0,
-            }
-        })
+            point(0.0, distance)
+        }
+    };
+    match wheel_scroll_amount {
+        WheelScrollAmount::Page => ScrollDelta::Pages(along_axis(wheel_notches)),
+        WheelScrollAmount::Units(units) => {
+            ScrollDelta::Lines(along_axis(wheel_notches * units as f32))
+        }
     }
 }
 

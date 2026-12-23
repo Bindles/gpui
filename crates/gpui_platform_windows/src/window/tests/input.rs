@@ -1,5 +1,5 @@
 use super::{inspect_window_on, with_custom_title_bar};
-use crate::WindowsPlatform;
+use crate::{WindowsPlatform, system_settings::WheelScrollAmount};
 use futures::{FutureExt, StreamExt, channel::mpsc};
 use gpui::{
     App, Bounds, DispatchEventResult, InputHandler, MouseButton, Pixels, PlatformInput,
@@ -62,6 +62,13 @@ fn client_drag_captures_until_release_and_wheels_use_screen_coordinates() -> any
     let (captured, released, events, scale) =
         with_custom_title_bar(|window, hwnd, _, platform| {
             let inner = platform.window_for_test(hwnd).unwrap();
+            let wheel_settings = &inner.system_settings.mouse_wheel_settings;
+            wheel_settings
+                .wheel_scroll_lines
+                .set(WheelScrollAmount::Units(3));
+            wheel_settings
+                .wheel_scroll_chars
+                .set(WheelScrollAmount::Units(3));
             let events = Rc::new(RefCell::new(Vec::new()));
             inner.state.callbacks.input.set(Some(Box::new({
                 let events = events.clone();
@@ -147,12 +154,11 @@ fn page_scroll_wheel_setting_scrolls_one_page() -> anyhow::Result<()> {
                 }
             }
         })));
-        // SPI_GETWHEELSCROLLLINES returns u32::MAX for "One screen at a time".
         inner
             .system_settings
             .mouse_wheel_settings
             .wheel_scroll_lines
-            .set(u32::MAX);
+            .set(WheelScrollAmount::Page);
         let notch = |steps: i16| WPARAM((steps as u16 as usize) << 16);
         // SAFETY: The messages carry no pointers and target this live HWND.
         unsafe {
@@ -182,23 +188,23 @@ fn wheel_scroll_delta_keeps_lines_and_uses_pages_for_pagescroll() {
     use crate::window::events::wheel_scroll_delta;
 
     assert!(matches!(
-        wheel_scroll_delta(true, 1.0, u32::MAX),
+        wheel_scroll_delta(true, 1.0, WheelScrollAmount::Page),
         ScrollDelta::Pages(delta) if delta == point(1.0, 0.0)
     ));
     assert!(matches!(
-        wheel_scroll_delta(true, -1.0, u32::MAX),
+        wheel_scroll_delta(true, -1.0, WheelScrollAmount::Page),
         ScrollDelta::Pages(delta) if delta == point(-1.0, 0.0)
     ));
     assert!(matches!(
-        wheel_scroll_delta(false, 2.0, u32::MAX),
+        wheel_scroll_delta(false, 2.0, WheelScrollAmount::Page),
         ScrollDelta::Pages(delta) if delta == point(0.0, 2.0)
     ));
     assert!(matches!(
-        wheel_scroll_delta(true, 2.0, 3),
+        wheel_scroll_delta(true, 2.0, WheelScrollAmount::Units(3)),
         ScrollDelta::Lines(delta) if delta == point(6.0, 0.0)
     ));
     assert!(matches!(
-        wheel_scroll_delta(false, 2.0, 3),
+        wheel_scroll_delta(false, 2.0, WheelScrollAmount::Units(3)),
         ScrollDelta::Lines(delta) if delta == point(0.0, 6.0)
     ));
 }
