@@ -796,7 +796,25 @@ impl ScrollDelta {
                 ScrollDelta::Lines(point(x, y))
             }
 
-            _ => other,
+            (ScrollDelta::Pages(a), ScrollDelta::Pages(b)) => {
+                let x = if a.x.signum() == b.x.signum() {
+                    a.x + b.x
+                } else {
+                    b.x
+                };
+
+                let y = if a.y.signum() == b.y.signum() {
+                    a.y + b.y
+                } else {
+                    b.y
+                };
+
+                ScrollDelta::Pages(point(x, y))
+            }
+
+            (ScrollDelta::Pixels(_), ScrollDelta::Lines(_) | ScrollDelta::Pages(_))
+            | (ScrollDelta::Lines(_), ScrollDelta::Pixels(_) | ScrollDelta::Pages(_))
+            | (ScrollDelta::Pages(_), ScrollDelta::Pixels(_) | ScrollDelta::Lines(_)) => other,
         }
     }
 }
